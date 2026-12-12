@@ -129,6 +129,9 @@ main() {
     fi
     (
         cd "$topdir/pkgbuild"
+        if [ -d /usr/lib/openssl-3/pkgconfig ]; then
+            export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        fi
         PKGEXT='.pkg.tar.zst' \
         BUILDDIR="$topdir/build" \
         PKGDEST="$topdir/pkgdest" \

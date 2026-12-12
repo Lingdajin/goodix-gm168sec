@@ -1987,13 +1987,16 @@ index 0000000..315a7f0
 +};
 diff --git a/libfprint/sigfm/meson.build b/libfprint/sigfm/meson.build
 new file mode 100644
-index 0000000..7915d4a
+index 0000000..cae5ea7
 --- /dev/null
 +++ b/libfprint/sigfm/meson.build
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +sigfm_sources = ['sigfm.cpp']
 +
-+opencv_dep = dependency('opencv4', required: true, version: '>=4.5.0')
++opencv_dep = dependency('opencv4', required: false, version: '>=4.5.0')
++if not opencv_dep.found()
++    opencv_dep = dependency('opencv5', required: true, version: '>=5.0.0')
++endif
 +
 +doctest_dep = dependency('doctest', required: false, version: ['>=2.0.0', '<3.0.0'])
 +if not doctest_dep.found()

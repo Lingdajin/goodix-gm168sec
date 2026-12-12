@@ -105,16 +105,20 @@ As a **non-root** user (`makepkg` forbids root):
 ./packaging/arch/build-arch.sh ./dist
 ```
 
-Packages the working-tree overlay into a local source tarball, invokes
-`makepkg` against `packaging/arch/PKGBUILD` and
-`packaging/arch/goodix-gm168.install` in a temporary directory, builds into
-`/opt/libfprint-gm168/lib`, installs `60-goodix-gm168-arch.conf`
-(`LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only), omits
-`provides`/`conflicts`/`replaces` against `libfprint`, preserves `psk.bin` and
-templates on upgrade/removal, and writes `.pkg.tar.zst`, `PKGBUILD`,
-`goodix-gm168.install`, and `SHA256SUMS` to `./dist`. Because Arch Linux
-updates `opencv` sonames on a rolling basis, prebuilt `.pkg.tar.zst` users may
-need to rebuild locally via `makepkg -si` when `opencv` advances.
+Packages the working-tree overlay into a local source tarball, prepends
+`/usr/lib/openssl-3/pkgconfig` to `PKG_CONFIG_PATH` when present (matching
+`PKGBUILD` `build()` so `openssl-3` resolves instead of Arch's default
+OpenSSL 4; manual Arch builds should export the same `PKG_CONFIG_PATH`),
+invokes `makepkg` against `packaging/arch/PKGBUILD` (`depends=('...' 'openssl-3' 'opencv')`)
+and `packaging/arch/goodix-gm168.install` in a temporary directory, uses the
+`opencv5` (`>= 5.0.0`) fallback in `libfprint/sigfm/meson.build` when `opencv4`
+is absent, builds into `/opt/libfprint-gm168/lib`, installs
+`60-goodix-gm168-arch.conf` (`LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only),
+omits `provides`/`conflicts`/`replaces` against `libfprint`, preserves
+`psk.bin` and templates on upgrade/removal, and writes `.pkg.tar.zst`,
+`PKGBUILD`, `goodix-gm168.install`, and `SHA256SUMS` to `./dist`. Because Arch
+Linux updates `opencv` sonames on a rolling basis, prebuilt `.pkg.tar.zst`
+users may need to rebuild locally via `makepkg -si` when `opencv` advances.
 
 ### CI and Release Workflows
 

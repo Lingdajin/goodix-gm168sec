@@ -19,8 +19,10 @@ git clone --branch v1.94.100 --depth 1 \
 
 ./tools/apply-overlay.sh ./libfprint-src
 
+# On Arch Linux (where default openssl is 4.x), prepend openssl-3 pkgconfig first:
+# export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 pkg-config --modversion openssl   # must report >= 3.0 and < 4.0
-pkg-config --modversion opencv4   # must report >= 4.5.0
+pkg-config --modversion opencv4 || pkg-config --modversion opencv5   # >= 4.5.0 or >= 5.0.0
 
 meson setup ./build-gm168 ./libfprint-src \
   --prefix="$PWD/prefix" \
@@ -153,10 +155,13 @@ system `libfprint`:
   absence of `Conflicts`/`Replaces`/`Provides` against `libfprint`, and
   `60-goodix-gm168-deb.conf` (`LD_LIBRARY_PATH` only, no `OPENSSL_CONF` or
   `ReadWritePaths`).
-- **Arch Linux (`packaging/arch/build-arch.sh`, non-root)**: runs `makepkg`
+- **Arch Linux (`packaging/arch/build-arch.sh`, non-root)**: prepends
+  `/usr/lib/openssl-3/pkgconfig` to `PKG_CONFIG_PATH` (since Arch ships
+  OpenSSL 4 as default `openssl` and uses `openssl-3` plus the `opencv5`
+  `>= 5.0.0` fallback in `libfprint/sigfm/meson.build`), runs `makepkg`
   `check()`, verifies private `/opt/libfprint-gm168/lib`, absence of
-  `provides`/`conflicts`/`replaces` against `libfprint`, `.PKGINFO` deps, and
-  `60-goodix-gm168-arch.conf`.
+  `provides`/`conflicts`/`replaces` against `libfprint`, `.PKGINFO` deps
+  (`openssl-3`, `opencv`, `fprintd`), and `60-goodix-gm168-arch.conf`.
 
 Build locally without installing the results:
 

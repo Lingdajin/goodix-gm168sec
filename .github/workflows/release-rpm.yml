@@ -138,9 +138,10 @@ jobs:
           done
 
           dropin="$(rpm2cpio "$bin_rpm" | cpio -i --to-stdout ./usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-rpm.conf 2>/dev/null)"
-          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib64' <<< "$dropin"
-          grep -Fxq 'Environment=OPENSSL_CONF=/etc/pki/tls/openssl3.cnf' <<< "$dropin"
-          if grep -qiE 'ReadWritePaths|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+          dropin_active="$(grep -Ev '^[[:space:]]*(#|$)' <<< "$dropin" || true)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib64' <<< "$dropin_active"
+          grep -Fxq 'Environment=OPENSSL_CONF=/etc/pki/tls/openssl3.cnf' <<< "$dropin_active"
+          if grep -qiE 'ReadWritePaths|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin_active"; then
             echo "FAIL: unexpected directive in RPM drop-in" >&2
             exit 1
           fi
@@ -294,8 +295,9 @@ jobs:
           done
 
           dropin="$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf)"
-          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin"
-          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+          dropin_active="$(grep -Ev '^[[:space:]]*(#|$)' <<< "$dropin" || true)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin_active"
+          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin_active"; then
             echo "FAIL: unexpected directive in deb drop-in" >&2
             exit 1
           fi
@@ -335,7 +337,7 @@ jobs:
             glib2-devel \
             libgusb \
             pixman \
-            openssl \
+            openssl-3 \
             opencv \
             doctest \
             cairo \
@@ -351,8 +353,13 @@ jobs:
 
       - name: Verify toolchain and OpenSSL 3 policy
         run: |
-          pkg-config --modversion openssl
-          pkg-config --modversion opencv4
+          pacman -Ql openssl-3 | grep -E 'libssl\.so|pkgconfig'
+          pacman -Ql opencv | grep -E '\.pc$|cmake/' || true
+          export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          ssl_ver="$(pkg-config --modversion openssl)"
+          echo "openssl=${ssl_ver}"
+          [[ "$ssl_ver" == 3.* ]] || { echo "FAIL: expected OpenSSL 3.x, got '$ssl_ver'" >&2; exit 1; }
+          pkg-config --modversion opencv4 || pkg-config --modversion opencv5
           gcc --version
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             version="$(awk -F= '/^pkgver=/ { print $2; exit }' packaging/arch/PKGBUILD)"
@@ -392,7 +399,7 @@ jobs:
 
           grep -Fxq 'pkgname = libfprint-goodix-gm168' <<< "$pkginfo"
           grep -Fxq "pkgver = ${version}-1" <<< "$pkginfo"
-          for dep in 'depend = fprintd' 'depend = openssl' 'depend = opencv'; do
+          for dep in 'depend = fprintd' 'depend = openssl-3' 'depend = opencv'; do
             if ! grep -Fxq "$dep" <<< "$pkginfo"; then
               echo "FAIL: missing '$dep' in .PKGINFO" >&2
               exit 1
@@ -428,8 +435,9 @@ jobs:
           done
 
           dropin="$(bsdtar -xOf "$pkg" usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf)"
-          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin"
-          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+          dropin_active="$(grep -Ev '^[[:space:]]*(#|$)' <<< "$dropin" || true)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin_active"
+          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin_active"; then
             echo "FAIL: unexpected directive in Arch drop-in" >&2
             exit 1
           fi

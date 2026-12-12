@@ -21,8 +21,12 @@ build prefix and run the unit tests first.
   - **Fedora 45**: `openssl3-devel` (default `openssl-devel` on Fedora 45 ships
     OpenSSL 4, which is rejected by the `goodix_gm168` build check)
   - **Fedora 44 / older**: `openssl-devel`
-  - **Arch Linux**: `openssl`
-- **OpenCV 4 (`opencv4 >= 4.5.0`)** with core, features2d, and calib3d
+  - **Arch Linux**: `openssl-3` (Arch ships OpenSSL 4 as default `openssl`;
+    prepend `/usr/lib/openssl-3/pkgconfig` to `PKG_CONFIG_PATH` when running
+    `meson` or `pkg-config` manually)
+- **OpenCV (`opencv4 >= 4.5.0`, or `opencv5 >= 5.0.0` fallback in
+  `libfprint/sigfm/meson.build` on Arch Linux)** with core, features2d, and
+  calib3d
 - **Optional unit-test headers**: `doctest` (`>= 2.0.0, < 3.0.0`) to build
   `sigfm-tests`, `cairo` for `fpi-assembling` test
 
@@ -50,14 +54,19 @@ sudo apt update && sudo apt install -y \
 ```bash
 sudo pacman -S --needed \
   base-devel git meson ninja pkgconf diffutils patch bzip2 \
-  glib2 glib2-devel libgusb pixman openssl opencv doctest cairo fprintd
+  glib2 glib2-devel libgusb pixman openssl-3 opencv doctest cairo fprintd
 ```
 
-Confirm pkg-config sees OpenSSL 3 and OpenCV 4:
+Confirm pkg-config sees OpenSSL 3 and OpenCV (on Arch Linux, prepend
+`/usr/lib/openssl-3/pkgconfig` so `openssl-3` resolves instead of OpenSSL 4,
+and check `opencv5` if `opencv4` is absent):
 
 ```bash
-pkg-config --modversion openssl   # must be >= 3.0 and < 4.0
-pkg-config --modversion opencv4   # must be >= 4.5.0
+# Arch Linux only (if OpenSSL 4 is installed as default openssl):
+export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+pkg-config --modversion openssl                     # must be >= 3.0 and < 4.0
+pkg-config --modversion opencv4 || pkg-config --modversion opencv5
 ```
 
 ## 1. Clone pinned `libfprint` and apply the overlay
@@ -297,10 +306,14 @@ build requirements above and run from the repository root:
 cd dist && sha256sum -c SHA256SUMS
 ```
 
-The helper clones pinned `libfprint v1.94.100`, verifies `HEAD`, runs
-`makepkg` in an isolated temporary workspace (executing `check()` including
-targeted/full `meson test` and `tests/test_timeouts.c`), and copies the
-`.pkg.tar.zst`, `PKGBUILD`, `goodix-gm168.install`, and `SHA256SUMS` to `dist/`.
+The helper clones pinned `libfprint v1.94.100`, verifies `HEAD`, prepends
+`/usr/lib/openssl-3/pkgconfig` to `PKG_CONFIG_PATH` (matching `PKGBUILD`
+`build()` so `openssl-3` resolves ahead of Arch's default OpenSSL 4, while
+`libfprint/sigfm/meson.build` falls back to `opencv5 >= 5.0.0` when `opencv4`
+is absent), runs `makepkg` in an isolated temporary workspace (executing
+`check()` including targeted/full `meson test` and `tests/test_timeouts.c`),
+and copies the `.pkg.tar.zst`, `PKGBUILD`, `goodix-gm168.install`, and
+`SHA256SUMS` to `dist/`.
 
 All package helpers and `.github/workflows/release-rpm.yml` verify the exact
 pinned upstream commit `80a4b5ec612892c5c056c48dddaa561452cf37ec`, run offline

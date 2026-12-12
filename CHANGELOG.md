@@ -39,16 +39,27 @@ All notable changes to the `goodix-gm168` overlay are documented in this file.
   `packaging/debian/{postinst,postrm}`, `packaging/arch/goodix-gm168.install`,
   and `sh -n` on `postinst` / `postrm`) to `test-ubuntu` in
   `.github/workflows/ci.yml`.
+- Updated `libfprint/sigfm/meson.build` (in
+  `patches/libfprint-v1.94.100-integration.patch`) to fall back to `opencv5`
+  (`>= 5.0.0`) when `opencv4` (`>= 4.5.0`) is absent (for Arch Linux OpenCV 5),
+  updated Arch packaging (`openssl-3` + `/usr/lib/openssl-3/pkgconfig`
+  `PKG_CONFIG_PATH` wiring in `packaging/arch/{PKGBUILD,build-arch.sh}`), and
+  updated `.github/workflows/release-rpm.yml` (active drop-in line checking
+  after stripping comments/blank lines, plus Arch `openssl-3` / `opencv5`
+  support).
 - Updated `README.md`, `README.ru.md`, `INSTALL.md`, `AGENTS.md`,
   `docs/DEVELOPMENT.md`, `docs/TESTING.md`, `docs/README.md`, and
   `docs/ru/README.md` with multi-distro isolated package install/build
-  instructions and rolling Arch `opencv` rebuild guidance.
+  instructions, Arch `openssl-3` / `opencv5` guidance, and rolling Arch
+  `opencv` rebuild notes.
 
 ### Validation
-- `0.2.2-experimental` makes no C/C++ driver or SIGFM changes relative to
-  `0.2.1-experimental` (the single-device `27c6:589a` `GFUSB_GM168SEC_APP_10036`
-  live validation documented under `0.2.1-experimental` stands on Fedora 45 for
-  driver and matcher behavior).
+- `0.2.2-experimental` makes no C/C++ driver or matcher source changes
+  relative to `0.2.1-experimental` (only `libfprint/sigfm/meson.build` adds an
+  `opencv5` `>= 5.0.0` dependency fallback when `opencv4` is absent; the
+  single-device `27c6:589a` `GFUSB_GM168SEC_APP_10036` live validation
+  documented under `0.2.1-experimental` stands on Fedora 45 for driver and
+  matcher behavior).
 - Multi-distro `.deb` and Arch Linux packaging scripts and metadata checks are
   verified **offline / in clean containers only**; no physical Ubuntu, Debian, or
   Arch hardware installation has been executed yet.

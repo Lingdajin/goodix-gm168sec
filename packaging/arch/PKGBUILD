@@ -10,7 +10,7 @@ pkgdesc="Experimental isolated libfprint build with Goodix GM168SEC SIGFM driver
 arch=('x86_64')
 url="https://github.com/mrcook1e-ai/goodix-gm168sec"
 license=('LGPL-2.1-or-later')
-depends=('fprintd' 'glib2' 'libgusb' 'pixman' 'openssl' 'opencv')
+depends=('fprintd' 'glib2' 'libgusb' 'pixman' 'openssl-3' 'opencv')
 makedepends=('git' 'meson' 'ninja' 'pkgconf' 'gcc' 'patch' 'diffutils' 'glib2-devel' 'doctest' 'cairo')
 options=('!debug')
 install=goodix-gm168.install
@@ -54,6 +54,9 @@ prepare() {
 }
 
 build() {
+    if [ -d /usr/lib/openssl-3/pkgconfig ]; then
+        export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
     rm -rf "$srcdir/build"
     meson setup "$srcdir/build" "$srcdir/libfprint" \
         --prefix=/opt/libfprint-gm168 \

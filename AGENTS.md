@@ -7,7 +7,7 @@ This repository is a public source overlay for the experimental **Goodix GM168SE
 Keep changes strictly separated by responsibility:
 
 - `driver/` — Canonical C11 driver sources and headers (`goodix_gm168.c`, `goodix_proto.{c,h}`, `goodix_tls.{c,h}`, `gm168_psk_recovery.{c,h}`, `gm168_frame_layout.h`, `gm168_capture_policy.h` (pure capture-selection policy: BG minimum mean, dual-frame pick, block-local pre-stretch raw rank, pre-stretch signal floor), `gm168_lifecycle.h`, `gm168_timeouts.h`, `gm168_usb_errors.h`, `gm168_trace.h`, `gm168_log.{c,h}`). Copied directly into `libfprint/drivers/goodix_gm168/` by `tools/apply-overlay.sh`.
-- `patches/libfprint-v1.94.100-integration.patch` — Integration patch against pinned upstream `libfprint v1.94.100` (`80a4b5ec612892c5c056c48dddaa561452cf37ec`). Houses `libfprint/sigfm/*`, core `FPI_PRINT_SIGFM` hooks, `tests/test-fpi-sigfm.c`, `tests/test-goodix-gm168-frame-layout.c`, OpenSSL 3 build policy (`>= 3.0, < 4.0`), `libfprint/meson.build` / `tests/meson.build` driver wiring, and `fprint-list-udev-hwdb.c` allowlist cleanup.
+- `patches/libfprint-v1.94.100-integration.patch` — Integration patch against pinned upstream `libfprint v1.94.100` (`80a4b5ec612892c5c056c48dddaa561452cf37ec`). Houses `libfprint/sigfm/*`, core `FPI_PRINT_SIGFM` hooks, `tests/test-fpi-sigfm.c`, `tests/test-goodix-gm168-frame-layout.c`, OpenSSL 3 build policy (`>= 3.0, < 4.0`), OpenCV `opencv4 >= 4.5.0` / `opencv5 >= 5.0.0` fallback in `libfprint/sigfm/meson.build`, `libfprint/meson.build` / `tests/meson.build` driver wiring, and `fprint-list-udev-hwdb.c` allowlist cleanup.
 - `tools/apply-overlay.sh` — Enforces clean `v1.94.100` target checkout, copies `driver/*` and `tests/test-goodix-gm168-psk-recovery.c`, checks and applies `patches/libfprint-v1.94.100-integration.patch`.
 - `tests/` — Standalone compile-time timeout/background contract plus runtime checks (`tests/test_timeouts.c`): `_Static_assert` pins on `driver/gm168_timeouts.h` (including the `GM168_CAPTURE_SETTLE_MS` default and clamp range), `driver/gm168_lifecycle.h` (`GM168_SUSPEND_JUMP_MS`, `GM168_INIT_BG_RETRY_MIN_BUDGET_MS`, and `INIT` deadline ordering), and `GM168_BG_MIN_MEAN_DEFAULT`, `GM168_RAW_RANK_BLOCK_PX`, `GM168_RAW_RANK_MAX_BLOCKS`, and `GM168_RAW_RANK_MIN_DEFAULT` from `driver/gm168_capture_policy.h`, the runtime cancellation/fast-path/suspend/`INIT_BG` lifecycle predicate matrix (`test_lifecycle_policy()`), and synthetic-buffer runtime checks of the dual-frame pick (`gm168_dual_pick`), effective rank (`gm168_effective_rank`), block-local raw rank (`gm168_raw_rank`), and pre-stretch signal floor (`gm168_raw_signal_ok`) helpers. PSK recovery tests (`tests/test-goodix-gm168-psk-recovery.c`), SIGFM tests (`tests/test-fpi-sigfm.c`, `libfprint/sigfm/tests.cpp`), and the packed-frame layout test (`tests/test-goodix-gm168-frame-layout.c`) run inside the patched `libfprint` build tree.
 - `packaging/` — Udev `uaccess` rule (`packaging/udev/70-goodix-gm168.rules`), isolated Fedora 45 RPM packaging (`packaging/fedora/{libfprint-goodix-gm168.spec,build-rpm.sh,fprintd-goodix-gm168.conf}`), Debian/Ubuntu `.deb` packaging (`packaging/debian/{build-deb.sh,fprintd-goodix-gm168.conf,postinst,postrm}`), and Arch Linux packaging (`packaging/arch/{PKGBUILD,build-arch.sh,fprintd-goodix-gm168.conf,goodix-gm168.install}`). Every package keeps the private runtime in `/opt/libfprint-gm168` (`/opt/libfprint-gm168/lib64` on Fedora; `/opt/libfprint-gm168/lib` on Debian/Ubuntu/Arch), installs a scoped `fprintd` drop-in (`LD_LIBRARY_PATH`, plus `OPENSSL_CONF` on Fedora only; no `ReadWritePaths`), preserves `/etc/goodix-gm168/psk.bin`, and must not replace/provide/conflict with system `libfprint`.
@@ -36,11 +36,16 @@ meson setup ./build ./libfprint-src \
   -Dinstalled-tests=false
 ```
 
-Verify OpenSSL 3 (`>= 3.0, < 4.0`) and OpenCV 4 (`>= 4.5.0`) before compiling:
+Verify OpenSSL 3 (`>= 3.0, < 4.0`) and OpenCV (`opencv4 >= 4.5.0`, or
+`opencv5 >= 5.0.0` on Arch Linux) before compiling (on Arch Linux, prepend
+`/usr/lib/openssl-3/pkgconfig` to `PKG_CONFIG_PATH` so `openssl-3` resolves
+instead of default OpenSSL 4):
 
 ```bash
+# Arch Linux manual builds only:
+# export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 pkg-config --modversion openssl
-pkg-config --modversion opencv4
+pkg-config --modversion opencv4 || pkg-config --modversion opencv5
 ```
 
 ### 2. Mandatory Targeted + Full Test Verification
