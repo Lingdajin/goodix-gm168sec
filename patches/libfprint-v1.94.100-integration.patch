@@ -2755,10 +2755,10 @@ index 0000000..8b9d004
 +#endif
 diff --git a/libfprint/sigfm/tests.cpp b/libfprint/sigfm/tests.cpp
 new file mode 100644
-index 0000000..c714c8c
+index 0000000..6eafaff
 --- /dev/null
 +++ b/libfprint/sigfm/tests.cpp
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,640 @@
 +// SIGFM unit tests (synthetic, no real biometric data)
 +//
 +// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
@@ -3137,10 +3137,17 @@ index 0000000..c714c8c
 +        cv::Mat img_a = make_synthetic_pattern(160, 128, 2026);
 +        cv::Mat img_c = make_synthetic_pattern(160, 128, 99991);
 +
-+        // Apply a genuine similarity transform: +10 deg, scale 1.05, shift (+6, -4)
-+        cv::Mat rot = cv::getRotationMatrix2D(cv::Point2f(80.0F, 64.0F), 10.0, 1.05);
-+        rot.at<double>(0, 2) += 6.0;
-+        rot.at<double>(1, 2) -= 4.0;
++        // Apply a genuine similarity transform: +10 deg, scale 1.05, shift (+6, -4).
++        // Compute the 2x3 matrix directly so OpenCV 4 and OpenCV 5 (where
++        // getRotationMatrix2D moved out of imgproc.hpp) both compile cleanly.
++        constexpr double kPi = 3.14159265358979323846;
++        constexpr double kAngleRad = 10.0 * kPi / 180.0;
++        constexpr double kScale = 1.05;
++        const double alpha = kScale * std::cos(kAngleRad);
++        const double beta = kScale * std::sin(kAngleRad);
++        cv::Mat rot = (cv::Mat_<double>(2, 3) <<
++            alpha,  beta, (1.0 - alpha) * 80.0 - beta * 64.0 + 6.0,
++            -beta, alpha, beta * 80.0 + (1.0 - alpha) * 64.0 - 4.0);
 +        cv::Mat img_b;
 +        cv::warpAffine(img_a, img_b, rot, img_a.size(), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
 +
