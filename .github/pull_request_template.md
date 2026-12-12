@@ -1,3 +1,5 @@
+Read before submitting: [English](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.md) | [Русский](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.ru.md).
+
 ## Description
 
 Briefly describe the change and its rationale.
@@ -8,7 +10,7 @@ Briefly describe the change and its rationale.
 - [ ] Core integration patch (`patches/libfprint-v1.94.100-integration.patch`)
 - [ ] Synthetic unit tests / timeout check (`tests/`)
 - [ ] Packaging / udev rules (`packaging/`)
-- [ ] Documentation (`docs/`, `README.md`, `INSTALL.md`)
+- [ ] Documentation (`docs/`, `README*.md`, `CONTRIBUTING*.md`, `INSTALL.md`)
 
 ## Mandatory Verification Checklist
 

@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         ### ⚠️ Strict Security & Privacy Warning
-        Before submitting, verify that your report complies with [CONTRIBUTING.md](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.md) and [SECURITY.md](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/SECURITY.md).
+        Before submitting, verify that your report complies with the contribution guide ([English](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.md) | [Русский](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.ru.md)) and [SECURITY.md](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/SECURITY.md).
 
         **NEVER** attach or paste:
         - Real device PSK bytes, PSK hashes, or Windows DPAPI / white-box blobs;

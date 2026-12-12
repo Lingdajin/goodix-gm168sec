@@ -10,17 +10,22 @@ set, or `/etc/goodix-gm168` by default:
 ```text
 /etc/goodix-gm168/            (root:root, mode 0700)
 ├── psk.bin                   (optional 32-byte backup, root:root, mode 0600)
-├── fdt_thresholds.bin        (optional 6-byte driver-saved FDT state, mode 0600)
+├── fdt_thresholds.bin        (optional 6-byte FDT state, mode 0600; written only if $GOODIX_GM168_DIR is set)
 ├── calib_windows.dat         (optional 140464-byte calibration block, mode 0600)
 └── cal_scale.bin             (optional 10240-byte scale plane, mode 0600)
 ```
 
-Before creating `fdt_thresholds.bin`, `gm168_ensure_private_dir` checks via
-`lstat` that the directory is not a symlink, is owned by the effective UID, and
-has no group or world permission bits (`0077 == 0`). PSK recovery performs no
-filesystem writes and needs no `ReadWritePaths` exception. Only the optional FDT
-state write may need such an exception under a restrictive systemd sandbox;
-prefer a standard drop-in over weakening directory permissions.
+Before writing `fdt_thresholds.bin`, `gm168_save_fdt_thresholds()` requires
+`$GOODIX_GM168_DIR` to be explicitly set and non-empty, and
+`gm168_ensure_private_dir()` checks via `g_lstat()` that the directory is not a
+symlink, is owned by the effective UID, and has no group or world permission
+bits (`0077 == 0`). Under the default `/etc/goodix-gm168` path (`$GOODIX_GM168_DIR`
+unset), `gm168_load_fdt_thresholds()` still reads any pre-existing
+`fdt_thresholds.bin` and `gm168_calibrate_fdt()` keeps runtime calibrated
+thresholds in memory, while performing no write, temp-file creation, or
+`access(W_OK)` syscalls on `/etc/goodix-gm168`. Neither PSK recovery nor FDT
+calibration needs a `ReadWritePaths` exception or SELinux write permission for
+`fprintd` on `/etc/goodix-gm168`.
 
 ## PSK lifecycle and Windows re-provisioning
 
@@ -46,11 +51,15 @@ Never commit or upload to issues/PRs:
 
 ## Authentication policy
 
-This driver is an experimental community preview with limited FAR/FRR testing
-and no independent security audit. Reciprocal matching removes ambiguous pairs
-but does not establish a new measured false-accept boundary. The revised
-matcher/quality/lifecycle code has synthetic proof only until a post-change live
-genuine/impostor A/B run is completed.
+This driver is an experimental community preview with single-device live smoke
+evidence only (`0.2.1` on one `27c6:589a`: `2` enrolled templates, `21/21`
+genuine matches, `3` wrong-finger touches across both templates returning
+`verify-no-match` with `0` false accepts) and no independent security audit.
+Reciprocal matching removes ambiguous pairs, but single-device checks do not
+establish population-scale FAR/FRR (`FAR=0` is **not** claimed). Suspend/resume
+(`systemctl suspend` and `CLOCK_BOOTTIME` suspend-gap invalidation) remains
+verified offline only in `tests/test_timeouts.c`, and multi-device, alternative
+firmware, and USB hotplug fault-injection coverage remain unvalidated.
 
 The keypoint/coverage gate changes unsuitable captures into centered-finger
 retries; it is not an anti-spoofing mechanism. Quality retries are separate from

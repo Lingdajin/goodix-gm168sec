@@ -34,7 +34,7 @@ After any Windows key rotation, an older Linux `psk.bin` will mismatch the senso
 
 ### Are `calib_windows.dat` and `cal_scale.bin` required?
 
-No. Both files are **optional**. By default, the driver captures `5` dark frames during `INIT`, validates that no finger is resting on the sensor (`GM168_BG_MIN_MEAN = 2500`, a provisional retune from `2200` on one device; override with `$GM168_BG_MIN_MEAN`), and runs dynamic background subtraction, 3×3 median filtering, 11-pixel envelope contrast stretching, and `2x` bilinear upscaling to `160x128`.
+No. Both files are **optional**. By default, the driver captures `5` dark frames during `INIT`, validates that no finger is resting on the sensor (`GM168_BG_MIN_MEAN = 2500`, a provisional retune from `2200` on one device; override with `$GM168_BG_MIN_MEAN`, retrying up to `GM168_BG_RETRIES = 7` times while `INIT` budget remains), and runs dynamic background subtraction, 3×3 median filtering, 11-pixel envelope contrast stretching, and `2x` bilinear upscaling to `160x128`.
 
 Do **not** fabricate synthetic calibration files or distribute per-device calibration blobs from another laptop. See [`IMAGE-PIPELINE.md`](IMAGE-PIPELINE.md).
 
@@ -64,7 +64,7 @@ There are two separate OpenSSL 3 requirements on Fedora 45:
 
 This overlay switches `goodix_gm168` from NBIS (`FPI_PRINT_NBIS`) to SIGFM (`FPI_PRINT_SIGFM`). Old NBIS templates stored in `/var/lib/fprint/` are incompatible with SIGFM and are safely rejected by `fp_print_compatible()`.
 
-Delete your existing templates (`fprintd-delete <user>`) and re-enroll (`20` stages). During enrollment, lift completely between touches and shift your finger slightly across zones—the anti-duplicate filter (`GM168_SIGFM_DUP_THRESHOLD = 15`) rejects identical repeated placements to maximize coverage across the small `4 × 3.2 mm` capacitive pad. Existing **SGFM v1** templates remain format-compatible with the reciprocal-matching update; no format migration is implied. See [`SIGFM.md`](SIGFM.md).
+Delete your existing templates (`fprintd-delete <user>`) and re-enroll (`20` stages). During enrollment, lift completely between touches and shift your finger slightly across zones—the anti-duplicate filter (`GM168_SIGFM_DUP_THRESHOLD = 25`, provisionally retuned from `15`; override with `$GM168_DUP_THRESH`) rejects identical repeated placements to maximize coverage across the small `4 × 3.2 mm` capacitive pad. Existing **SGFM v1** templates remain format-compatible with the reciprocal-matching update; no format migration is implied. See [`SIGFM.md`](SIGFM.md).
 
 ### Why does it ask me to center my finger instead of reporting a match result?
 
@@ -88,4 +88,4 @@ The revised SIGFM gate rejects frames with fewer than `30` keypoints or insuffic
   - Raw fingerprint images (`.pgm`, `.png`, `.raw`, including `GM168_DUMP_FRAMES` output) or `/var/lib/fprint/` templates;
   - `GM168_LOG_DIR` session logs, `.pcapng` USB captures, VM images, firmware binaries, or proprietary Windows driver files.
 
-See [`CONTRIBUTING.md`](../CONTRIBUTING.md) and [`SECURITY.md`](../SECURITY.md) before opening an issue or security advisory.
+See [`CONTRIBUTING.md`](../CONTRIBUTING.md) / [`CONTRIBUTING.ru.md`](../CONTRIBUTING.ru.md) and [`SECURITY.md`](../SECURITY.md) before opening an issue or security advisory.

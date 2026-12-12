@@ -55,7 +55,8 @@
 /* GM168_BG_MIN_MEAN_DEFAULT lives in gm168_capture_policy.h so the standalone
  * contract test can pin the background acceptance boundary. Retry, settle,
  * and timeout constants live in gm168_timeouts.h (see G13). */
-#define GM168_BG_RETRIES_DEFAULT  3
+#define GM168_BG_RETRIES_DEFAULT  7
+#define GM168_INIT_BG_QUIET_POLLS 3
 
 // --- INITIALIZATION STATE MACHINE ---
 enum init_states {
@@ -146,9 +147,16 @@ struct _FpDeviceGoodixGm168 {
      * In that case keep generation/USB alive and defer DEINIT until the SSM
      * finishes, so the next fast-path activation still has FDT armed. */
     gboolean rearm_active;
+    FpiSsm  *rearm_ssm;      /* non-owning pointer while rearm_active is TRUE */
     gboolean deinit_pending;
     gboolean active_state;
     gboolean active_capture; /* TRUE while capture SSM runs -- suppress poll restart */
+    gboolean settle_pending; /* TRUE while capture_after_settle_cb timer is armed */
+    gboolean fast_path_valid;
+    gboolean suspend_invalidated;
+    gboolean hw_sleep_offset_valid;
+    gint64   hw_sleep_offset_ms;
+    gboolean init_touch_pending;
 
     /* Background (dark) reference, GM168_FRAME_PIXELS uint16 values in
      * row-major 64×80 layout. NULL until the BG-capture loop finishes
@@ -167,6 +175,7 @@ struct _FpDeviceGoodixGm168 {
     gboolean bg_wait_lift_consumed;
     int      bg_wait_lift_rearm32;
     gboolean bg_wait_lift_rearm_only;
+    int      bg_wait_lift_quiet_polls;
     /* Per-device FDT thresholds derived from the dark capacitive baseline. */
     guint8   fdt_setup[35];
     gboolean fdt_calibrated;
@@ -250,9 +259,93 @@ struct _FpDeviceGoodixGm168 {
     guint8  *tls_dec_buf;
 };
 
-struct SsmData {
-    guint generation;
+enum Gm168SsmKind {
+    GM168_SSM_NONE = 0,
+    GM168_SSM_INIT,
+    GM168_SSM_CAPTURE,
+    GM168_SSM_REARM,
+    GM168_SSM_RECOVER,
+    GM168_SSM_DEINIT,
 };
+
+struct SsmData {
+    enum Gm168SsmKind kind;
+    guint             generation;
+};
+
+enum rearm_states {
+    REARM_34_1 = 0,
+    REARM_34_1_ACK,
+    REARM_34_2,
+    REARM_34_2_ACK,
+    REARM_DELAY,
+    REARM_AE,
+    REARM_AE_ACK,
+    REARM_32,
+    REARM_32_ACK,
+    REARM_WAIT_LIFT,
+    REARM_NUM_STATES
+};
+
+/* Temporary data for REARM SSM completion and lift-wait state. */
+struct RearmData {
+    struct SsmData base;
+    GError  *err;
+    /* TRUE = quality-gate wants another capture: skip finger-off report,
+     * skip image_captured, just re-arm and start_capture_ssm again. */
+    gboolean retry;
+    /* TRUE = wait_lift_cb or REARM_32_ACK saw an FDT touch event, meaning
+     * FDT fired and was consumed. On timeout/lift we must jump back to
+     * REARM_32 to re-arm FDT; without this start_polling listens on a
+     * dead FDT and the sensor appears frozen. */
+    gboolean consumed_touch;
+    /* Number of times wait_lift_cb has already jumped back to REARM_32.
+     * Capped at GM168_WAIT_LIFT_MAX_REARMS to break the residual-
+     * capacitance loop where FDT re-fires immediately after every re-arm. */
+    gint rearm32_count;
+    /* Set when cap is reached: re-arm FDT in REARM_32 then skip the
+     * wait_lift loop entirely. Ensures polling starts with FDT armed. */
+    gboolean fdt_rearm_only;
+    /* TRUE while REARM_WAIT_LIFT has an active wait_lift_cb transfer in flight. */
+    gboolean wait_lift_in_progress;
+    /* TRUE if FDT fired during the final cap-bypass REARM_32_ACK. */
+    gboolean fdt_disarmed_at_cap;
+};
+
+_Static_assert (offsetof (struct RearmData, base) == 0,
+                "RearmData must start with SsmData");
+
+enum recover_states {
+    RECOVER_SESSION = 0,
+    RECOVER_SESSION_ACK,
+    RECOVER_ARM,
+    RECOVER_ARM_ACK,
+    RECOVER_FDT,
+    RECOVER_FDT_ACK,
+    RECOVER_34_1,
+    RECOVER_34_1_ACK,
+    RECOVER_34_2,
+    RECOVER_34_2_ACK,
+    RECOVER_DELAY,
+    RECOVER_AE,
+    RECOVER_AE_ACK,
+    RECOVER_32,
+    RECOVER_32_ACK,
+    RECOVER_WAIT_LIFT,
+    RECOVER_NUM_STATES
+};
+
+struct RecoverData {
+    struct SsmData base;
+    GError  *capture_error;
+    gboolean consumed_touch;
+    gint     rearm32_count;
+    gboolean fdt_rearm_only;
+    gboolean fdt_disarmed_at_cap;
+};
+
+_Static_assert (offsetof (struct RecoverData, base) == 0,
+                "RecoverData must start with SsmData");
 
 #define GM168_CAP_RX_RETRIG_AFTER 2
 
@@ -277,7 +370,7 @@ struct SsmData {
 #define GM168_WAIT_LIFT_POLL_MAX_MS     1000
 /* SIGFM tunables: score = RANSAC inliers; 20 stages for coverage on small sensor. */
 #define GM168_SIGFM_THRESHOLD        7
-#define GM168_SIGFM_DUP_THRESHOLD    15
+#define GM168_SIGFM_DUP_THRESHOLD    25
 #define GM168_SIGFM_VERIFY_RETRIES   2
 #define GM168_SIGFM_MIN_KEYPOINTS    30
 #define GM168_SIGFM_MIN_COVERAGE     0.55
@@ -508,6 +601,18 @@ gm168_load_fdt_thresholds (struct _FpDeviceGoodixGm168 *self)
 static void
 gm168_save_fdt_thresholds (struct _FpDeviceGoodixGm168 *self)
 {
+    /* Only persist when $GOODIX_GM168_DIR is explicitly set. Under default
+     * /etc/goodix-gm168 (SELinux etc_t), fprintd_t write attempts — including
+     * access(W_OK) or temp-file creation — emit AVC denied { write } on every
+     * cold init, while gm168_calibrate_fdt() already recomputes self->fdt_setup
+     * in memory from the 0x34 dark baseline. */
+    const char *env_dir = g_getenv ("GOODIX_GM168_DIR");
+    if (!env_dir || env_dir[0] == '\0') {
+        fp_dbg ("goodix-gm168: keeping runtime FDT thresholds in memory "
+                "(GOODIX_GM168_DIR unset)");
+        return;
+    }
+
     g_autofree char *dir = gm168_psk_dir ();
     g_autofree char *path = g_build_filename (dir, "fdt_thresholds.bin", NULL);
     guint8 data[6];
@@ -1511,11 +1616,69 @@ gm168_action_active (FpDeviceGoodixGm168 *self)
 
     action = fpi_device_get_current_action (FP_DEVICE (self));
     if (action != FPI_DEVICE_ACTION_ENROLL &&
+        action != FPI_DEVICE_ACTION_VERIFY &&
         action != FPI_DEVICE_ACTION_IDENTIFY &&
         action != FPI_DEVICE_ACTION_CAPTURE)
         return FALSE;
 
     return !fpi_device_action_is_cancelled (FP_DEVICE (self));
+}
+
+static gboolean
+gm168_read_sleep_offset_ms (gint64 *out_ms)
+{
+    struct timespec boot = { 0 };
+    struct timespec mono = { 0 };
+    gint64 boot_ms;
+    gint64 mono_ms;
+
+    /* Read CLOCK_BOOTTIME before CLOCK_MONOTONIC so normal thread preemption
+     * between the two syscalls cannot manufacture a positive jump. */
+    if (clock_gettime (CLOCK_BOOTTIME, &boot) != 0)
+        return FALSE;
+    if (clock_gettime (CLOCK_MONOTONIC, &mono) != 0)
+        return FALSE;
+
+    boot_ms = (gint64) boot.tv_sec * 1000 + (gint64) (boot.tv_nsec / 1000000);
+    mono_ms = (gint64) mono.tv_sec * 1000 + (gint64) (mono.tv_nsec / 1000000);
+    *out_ms = boot_ms - mono_ms;
+    return TRUE;
+}
+
+static void
+gm168_invalidate_fast_path (FpDeviceGoodixGm168 *self, const char *reason)
+{
+    if (self->fast_path_valid)
+        fp_dbg ("invalidating fast path: %s", reason ? reason : "unknown");
+    self->fast_path_valid = FALSE;
+}
+
+static gint64
+gm168_ssm_remaining_ms (FpDeviceGoodixGm168 *self)
+{
+    if (self->ssm_deadline_us <= 0)
+        return G_MAXINT64;
+
+    gint64 rem_us = self->ssm_deadline_us - g_get_monotonic_time ();
+    return rem_us > 0 ? rem_us / 1000 : 0;
+}
+
+static inline void
+gm168_read_fdt_channels (const guint8 *pkt,
+                         guint16 *ch0, guint16 *ch1, guint16 *ch2)
+{
+    *ch0 = pkt[11] | ((guint16) pkt[12] << 8);
+    *ch1 = pkt[13] | ((guint16) pkt[14] << 8);
+    *ch2 = pkt[15] | ((guint16) pkt[16] << 8);
+}
+
+static gboolean
+gm168_is_fdt_non_touch_pkt (const guint8 *buf, gsize len)
+{
+    return len >= GOODIX_GM168_TOUCH_PKT_LEN &&
+           buf[0] == GOODIX_GM168_PKT_CMD &&
+           buf[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP &&
+           buf[GOODIX_GM168_TOUCH_STATUS_OFF] != GOODIX_GM168_STATUS_TOUCH;
 }
 
 static gboolean
@@ -1543,10 +1706,12 @@ gm168_ssm_callback_guard (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
 }
 
 static void
-gm168_ssm_set_generation (FpDeviceGoodixGm168 *self, FpiSsm *ssm)
+gm168_ssm_set_generation (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
+                          enum Gm168SsmKind kind)
 {
     struct SsmData *data = g_new0 (struct SsmData, 1);
 
+    data->kind = kind;
     data->generation = self->generation;
     fpi_ssm_set_data (ssm, data, g_free);
 }
@@ -1629,6 +1794,7 @@ ack_cb (FpiUsbTransfer *transfer, FpDevice *device, gpointer user_data, GError *
 {
     FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (device);
     gboolean got_immediate = FALSE;
+    gboolean got_touch_in_fdt_ack = FALSE;
     gsize offset = 0;
 
     if (!gm168_ssm_callback_guard (self, transfer->ssm, error))
@@ -1651,13 +1817,15 @@ ack_cb (FpiUsbTransfer *transfer, FpDevice *device, gpointer user_data, GError *
         return;
     }
 
-    while (offset + 4 <= transfer->actual_length) {
+    while (transfer->actual_length > 0 &&
+           offset + 4 <= (gsize) transfer->actual_length) {
         const guint8 *packet = transfer->buffer + offset;
         guint16 inner_len = (guint16) packet[1] |
                             ((guint16) packet[2] << 8);
         gsize packet_len = 4 + (gsize) inner_len;
 
-        if (packet_len <= 4 || offset + packet_len > transfer->actual_length)
+        if (packet_len <= 4 ||
+            offset + packet_len > (gsize) transfer->actual_length)
             break;
 
         if (packet[0] == GOODIX_GM168_PKT_CMD) {
@@ -1695,6 +1863,21 @@ ack_cb (FpiUsbTransfer *transfer, FpDevice *device, gpointer user_data, GError *
 
                 gm168_calibrate_fdt (self, packet, packet_len);
                 if (goodix_gm168_is_touch_event (packet, packet_len)) {
+                    guint16 ch0 = 0, ch1 = 0, ch2 = 0;
+
+                    gm168_read_fdt_channels (packet, &ch0, &ch1, &ch2);
+                    fp_dbg ("ack_cb: FDT touch (type=0x%02x echo=0x%02x status=0x%02x "
+                            "expected=0x%02x ch0=%u ch1=%u ch2=%u)",
+                            packet[0], echo, status, self->expected_ack_cmd,
+                            ch0, ch1, ch2);
+                    /* GM168 FDT is one-shot; when a finger touches during
+                     * FDT_SETUP(0x32), the 0x32/0x02 touch event may arrive
+                     * alone or coalesced with 0x32/0x00. Treat it as
+                     * acknowledging 0x32 with FDT consumed. */
+                    if (self->expected_ack_cmd == GOODIX_GM168_CMD_FDT_SETUP) {
+                        got_immediate = TRUE;
+                        got_touch_in_fdt_ack = TRUE;
+                    }
                     offset += packet_len;
                     continue;
                 }
@@ -1719,6 +1902,45 @@ ack_cb (FpiUsbTransfer *transfer, FpDevice *device, gpointer user_data, GError *
     }
 
     if (got_immediate) {
+        if (got_touch_in_fdt_ack) {
+            void *ssm_raw = fpi_ssm_get_data (transfer->ssm);
+            struct SsmData *ssm_data = ssm_raw;
+            int cur_state = fpi_ssm_get_cur_state (transfer->ssm);
+
+            if (ssm_data && ssm_data->kind == GM168_SSM_INIT &&
+                cur_state == INIT_BG_REARM_32_ACK) {
+                if (self->bg_waiting_lift) {
+                    self->bg_wait_lift_consumed = TRUE;
+                    self->bg_wait_lift_quiet_polls = 0;
+                    fp_dbg ("INIT_BG_REARM_32_ACK: FDT touch consumed during BG lift wait");
+                } else {
+                    self->init_touch_pending = TRUE;
+                    gm168_invalidate_fast_path (self,
+                                                "FDT touch consumed during INIT_BG_REARM_32_ACK");
+                    fp_dbg ("INIT_BG_REARM_32_ACK: FDT touch consumed after BG — deferring capture");
+                }
+            } else if (ssm_data && ssm_data->kind == GM168_SSM_REARM &&
+                       cur_state == REARM_32_ACK) {
+                struct RearmData *rd = ssm_raw;
+                rd->consumed_touch = TRUE;
+                if (rd->fdt_rearm_only) {
+                    rd->fdt_disarmed_at_cap = TRUE;
+                    fp_warn ("REARM_32_ACK: FDT touch fired during cap bypass rearm — FDT disarmed");
+                } else {
+                    fp_dbg ("REARM_32_ACK: FDT touch consumed during 0x32 ACK");
+                }
+            } else if (ssm_data && ssm_data->kind == GM168_SSM_RECOVER &&
+                       cur_state == RECOVER_32_ACK) {
+                struct RecoverData *rd = ssm_raw;
+                rd->consumed_touch = TRUE;
+                if (rd->fdt_rearm_only) {
+                    rd->fdt_disarmed_at_cap = TRUE;
+                    fp_warn ("RECOVER_32_ACK: FDT touch fired during cap bypass rearm — FDT disarmed");
+                } else {
+                    fp_dbg ("RECOVER_32_ACK: FDT touch consumed during 0x32 ACK");
+                }
+            }
+        }
         self->ack_retry = 0;
         fpi_ssm_next_state (transfer->ssm);
     } else {
@@ -1918,6 +2140,7 @@ gm168_handle_fatal_usb_error (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
     if (cls == GM168_USB_ERR_NO_DEVICE) {
         fp_warn ("%s: device removed (NO_DEVICE) — marking dead", where);
         self->device_dead = TRUE;
+        gm168_invalidate_fast_path (self, "device removed");
         fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
             FP_DEVICE_ERROR_REMOVED,
             "device disappeared during %s: %s", where, error->message));
@@ -2353,6 +2576,7 @@ out:
 
 static void bg_rx_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error);
 static void init_bg_wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error);
+static void gm168_fail_init_bg_budget (FpiSsm *ssm, gint64 rem_ms);
 
 static gint
 gm168_env_int (const char *name, gint def_val, gint min_val, gint max_val)
@@ -2418,6 +2642,14 @@ gm168_capture_settle_ms (void)
                           GM168_CAPTURE_SETTLE_MS,
                           GM168_CAPTURE_SETTLE_MIN_MS,
                           GM168_CAPTURE_SETTLE_MAX_MS);
+}
+
+static gfloat
+gm168_raw_rank_min (void)
+{
+    return (gfloat) gm168_env_double ("GM168_RAW_RANK_MIN",
+                                      (gdouble) GM168_RAW_RANK_MIN_DEFAULT,
+                                      0.0, 16777216.0);
 }
 
 static void
@@ -2821,31 +3053,38 @@ init_run_state (FpiSsm *ssm, FpDevice *dev)
                 if (min_mean > 0 && bg_mean < (double) min_mean) {
                     int frames = self->bg_frames_captured;
                     gint max_retries = gm168_bg_retries ();
+                    gint64 rem_ms = gm168_ssm_remaining_ms (self);
                     g_free (bg);
                     g_clear_pointer (&self->background_sum, g_free);
                     self->bg_frames_captured = 0;
 
-                    fp_warn ("INIT_BG: invalid background (bg_mean=%.2f < %d, sum=%u, min=%u, max=%u, attempt %d/%d) — finger on sensor?",
+                    fp_warn ("INIT_BG: invalid background (bg_mean=%.2f < %d, sum=%u, min=%u, max=%u, attempt %d/%d, rem=%lldms) — finger on sensor?",
                              bg_mean, min_mean, sum, lo, hi,
-                             self->bg_retry_count + 1, max_retries + 1);
+                             self->bg_retry_count + 1, max_retries + 1,
+                             (long long) rem_ms);
                     GM168_LOG_BG (&self->log,
                                   "REJECT ×%d mean=%.1f<%d (try %d/%d)",
                                   frames, bg_mean, min_mean,
                                   self->bg_retry_count + 1, max_retries + 1);
 
-                    if (self->bg_retry_count < max_retries) {
+                    if (gm168_init_bg_has_budget (self->bg_retry_count,
+                                                  max_retries,
+                                                  rem_ms,
+                                                  GM168_INIT_BG_RETRY_MIN_BUDGET_MS)) {
                         self->bg_retry_count++;
                         self->bg_waiting_lift = TRUE;
                         self->bg_wait_lift_consumed = FALSE;
                         self->bg_wait_lift_rearm32 = 0;
                         self->bg_wait_lift_rearm_only = FALSE;
+                        self->bg_wait_lift_quiet_polls = 0;
                         fpi_ssm_next_state (ssm); /* → INIT_BG_REARM_34_1 */
                     } else {
                         fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
                             FP_DEVICE_ERROR_GENERAL,
-                            "Invalid dark background after %d attempts "
-                            "(bg_mean=%.1f < %d — remove finger from sensor)",
-                            max_retries + 1, bg_mean, min_mean));
+                            "Invalid dark background after %d attempt(s) "
+                            "(bg_mean=%.1f < %d, %lld ms INIT budget left — remove finger from sensor)",
+                            self->bg_retry_count + 1, bg_mean, min_mean,
+                            (long long) rem_ms));
                     }
                     break;
                 }
@@ -2910,23 +3149,37 @@ init_run_state (FpiSsm *ssm, FpDevice *dev)
                 break;
             }
             if (self->bg_wait_lift_rearm_only) {
+                gint64 rem_ms = gm168_ssm_remaining_ms (self);
                 self->bg_waiting_lift = FALSE;
+                self->bg_wait_lift_consumed = FALSE;
                 self->bg_wait_lift_rearm_only = FALSE;
+                self->bg_wait_lift_quiet_polls = 0;
+                if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS) {
+                    gm168_fail_init_bg_budget (ssm, rem_ms);
+                    break;
+                }
                 fp_dbg ("INIT_BG wait_lift: FDT cap reached — retrying BG capture");
                 GM168_LOG_LIFT (&self->log, "BG-retry FDT cap — retry BG");
                 fpi_ssm_jump_to_state (ssm, INIT_SESSION);
                 break;
             }
-            fp_dbg ("INIT_BG wait_lift: watching for finger release (retry %d)",
-                    self->bg_retry_count);
-            GM168_LOG_LIFT (&self->log, "BG-retry watching…");
             {
+                gint poll_ms = gm168_wait_lift_poll_ms ();
+                gint64 rem_ms = gm168_ssm_remaining_ms (self);
+                if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS ||
+                    rem_ms <= (gint64) poll_ms + 50) {
+                    gm168_fail_init_bg_budget (ssm, rem_ms);
+                    break;
+                }
+                fp_dbg ("INIT_BG wait_lift: watching for finger release (retry %d, consumed=%d)",
+                        self->bg_retry_count, self->bg_wait_lift_consumed);
+                GM168_LOG_LIFT (&self->log, "BG-retry watching…");
                 FpiUsbTransfer *t = fpi_usb_transfer_new (dev);
                 fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN,
                                             GOODIX_GM168_EP_IN_SIZE);
                 t->ssm = ssm;
                 t->short_is_error = FALSE;
-                fpi_usb_transfer_submit (t, (guint) gm168_wait_lift_poll_ms (),
+                fpi_usb_transfer_submit (t, (guint) poll_ms,
                                          self->io_cancellable,
                                          init_bg_wait_lift_cb, NULL);
             }
@@ -2975,6 +3228,9 @@ init_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
     if (error) {
         fp_warn("Initialization failed: %s", error->message);
         GM168_LOG_ERR (&self->log, "init failed: %s", error->message);
+        self->fast_path_valid = FALSE;
+        self->hw_sleep_offset_valid = FALSE;
+        self->init_touch_pending = FALSE;
         if (self->tls.ssl)
             goodix_gm168_tls_deinit (&self->tls);
         OPENSSL_cleanse (goodix_gm168_psk, sizeof (goodix_gm168_psk));
@@ -2983,7 +3239,13 @@ init_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
         return;
     }
 
-    fp_dbg("Device completely armed and initialized");
+    self->hw_sleep_offset_valid =
+        gm168_read_sleep_offset_ms (&self->hw_sleep_offset_ms);
+    self->fast_path_valid = !self->init_touch_pending &&
+                            !self->suspend_invalidated &&
+                            self->hw_sleep_offset_valid;
+    fp_dbg("Device completely armed and initialized (fast_path_valid=%d sleep_offset_valid=%d)",
+           self->fast_path_valid, self->hw_sleep_offset_valid);
     {
         double ms = (self->log.init_start_us > 0)
                   ? (g_get_monotonic_time () - self->log.init_start_us) / 1000.0
@@ -3070,6 +3332,8 @@ bg_rx_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *e
             g_clear_pointer (&self->background_sum, g_free);
             self->bg_frames_captured = 0;
             self->bg_waiting_lift = FALSE;
+            self->bg_wait_lift_consumed = FALSE;
+            self->bg_wait_lift_quiet_polls = 0;
             self->ack_retry = 0;
             fpi_ssm_jump_to_state (transfer->ssm, INIT_BG_REARM_34_1);
             return;
@@ -3105,9 +3369,47 @@ bg_rx_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *e
 }
 
 static void
+gm168_fail_init_bg_budget (FpiSsm *ssm, gint64 rem_ms)
+{
+    fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
+        FP_DEVICE_ERROR_GENERAL,
+        "Invalid dark background: insufficient INIT budget (%lld ms left) "
+        "— remove finger from sensor",
+        (long long) rem_ms));
+}
+
+static void
+gm168_init_bg_rearm_or_fail (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
+                             gint64 rem_ms)
+{
+    self->bg_wait_lift_consumed = FALSE;
+    self->bg_wait_lift_quiet_polls = 0;
+
+    if (gm168_init_bg_can_rearm (self->bg_wait_lift_rearm32,
+                                 GM168_WAIT_LIFT_MAX_REARMS,
+                                 rem_ms,
+                                 GM168_INIT_BG_RETRY_MIN_BUDGET_MS)) {
+        self->bg_wait_lift_rearm32++;
+        fp_dbg ("INIT_BG wait_lift: FDT consumed — re-arming INIT_BG_REARM_32 (%d/%d, rem=%lldms)",
+                self->bg_wait_lift_rearm32, GM168_WAIT_LIFT_MAX_REARMS,
+                (long long) rem_ms);
+        GM168_LOG_LIFT (&self->log, "BG-retry FDT consumed — re-arm");
+        fpi_ssm_jump_to_state (ssm, INIT_BG_REARM_32);
+    } else if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS) {
+        gm168_fail_init_bg_budget (ssm, rem_ms);
+    } else {
+        fp_dbg ("INIT_BG wait_lift: FDT cap reached — re-arming FDT then retrying BG");
+        self->bg_wait_lift_rearm_only = TRUE;
+        fpi_ssm_jump_to_state (ssm, INIT_BG_REARM_32);
+    }
+}
+
+static void
 init_bg_wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
 {
     FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (dev);
+    gint poll_ms = gm168_wait_lift_poll_ms ();
+    gint64 rem_ms;
 
     if (!gm168_ssm_callback_guard (self, transfer->ssm, error))
         return;
@@ -3116,67 +3418,89 @@ init_bg_wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_dat
         return;
     }
 
+    rem_ms = gm168_ssm_remaining_ms (self);
+
     if (error) {
         if (gm168_handle_fatal_usb_error (self, transfer->ssm, &error, "init_bg_wait_lift_cb"))
             return;
         if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT)) {
             g_error_free (error);
             if (self->bg_wait_lift_consumed) {
-                self->bg_wait_lift_consumed = FALSE;
-                if (self->bg_wait_lift_rearm32 < GM168_WAIT_LIFT_MAX_REARMS) {
-                    self->bg_wait_lift_rearm32++;
-                    fp_dbg ("INIT_BG wait_lift: FDT consumed — re-arming INIT_BG_REARM_32 (%d/%d)",
-                            self->bg_wait_lift_rearm32, GM168_WAIT_LIFT_MAX_REARMS);
-                    GM168_LOG_LIFT (&self->log, "BG-retry FDT consumed — re-arm");
-                    fpi_ssm_jump_to_state (transfer->ssm, INIT_BG_REARM_32);
-                } else {
-                    fp_dbg ("INIT_BG wait_lift: FDT cap reached — re-arming FDT then retrying BG");
-                    self->bg_wait_lift_rearm_only = TRUE;
-                    fpi_ssm_jump_to_state (transfer->ssm, INIT_BG_REARM_32);
+                gm168_init_bg_rearm_or_fail (self, transfer->ssm, rem_ms);
+                return;
+            }
+
+            self->bg_wait_lift_quiet_polls++;
+            if (self->bg_wait_lift_quiet_polls < GM168_INIT_BG_QUIET_POLLS) {
+                if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS ||
+                    rem_ms <= (gint64) poll_ms + 50) {
+                    gm168_fail_init_bg_budget (transfer->ssm, rem_ms);
+                    return;
                 }
+                fp_dbg ("INIT_BG wait_lift: quiet poll %d/%d (rem=%lldms)",
+                        self->bg_wait_lift_quiet_polls,
+                        GM168_INIT_BG_QUIET_POLLS,
+                        (long long) rem_ms);
+            } else if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS) {
+                gm168_fail_init_bg_budget (transfer->ssm, rem_ms);
+                return;
             } else {
-                fp_dbg ("INIT_BG wait_lift: timeout — finger gone, retrying BG capture");
+                fp_dbg ("INIT_BG wait_lift: %d quiet polls — finger gone, retrying BG capture",
+                        self->bg_wait_lift_quiet_polls);
                 GM168_LOG_LIFT (&self->log, "✓ finger gone — retry BG");
                 self->bg_waiting_lift = FALSE;
                 fpi_ssm_jump_to_state (transfer->ssm, INIT_SESSION);
+                return;
             }
+        } else {
+            fpi_ssm_mark_failed (transfer->ssm, error);
             return;
         }
-        fpi_ssm_mark_failed (transfer->ssm, error);
-        return;
+    } else {
+        const guint8 *buf = transfer->buffer;
+        gsize len = transfer->actual_length > 0 ? (gsize) transfer->actual_length : 0;
+
+        if (goodix_gm168_is_touch_event (buf, len)) {
+            guint16 ch0 = 0, ch1 = 0, ch2 = 0;
+
+            self->bg_wait_lift_consumed = TRUE;
+            self->bg_wait_lift_quiet_polls = 0;
+            gm168_read_fdt_channels (buf, &ch0, &ch1, &ch2);
+            fp_dbg ("INIT_BG wait_lift: FDT touch ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
+            GM168_LOG_LIFT (&self->log, "BG-retry FDT touch ch0=%u ch1=%u ch2=%u",
+                            ch0, ch1, ch2);
+        } else if (gm168_is_fdt_non_touch_pkt (buf, len)) {
+            fp_dbg ("INIT_BG wait_lift: FDT lift status=0x%02X",
+                    buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
+            if (self->bg_wait_lift_consumed) {
+                gm168_init_bg_rearm_or_fail (self, transfer->ssm, rem_ms);
+                return;
+            }
+            if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS) {
+                gm168_fail_init_bg_budget (transfer->ssm, rem_ms);
+                return;
+            }
+            GM168_LOG_LIFT (&self->log, "✓ BG-retry FDT lift");
+            self->bg_waiting_lift = FALSE;
+            fpi_ssm_jump_to_state (transfer->ssm, INIT_SESSION);
+            return;
+        } else {
+            fp_dbg ("INIT_BG wait_lift: draining non-FDT packet (type=0x%02X len=%zu)",
+                    len > 0 ? buf[0] : 0, len);
+        }
     }
 
-    const guint8 *buf = transfer->buffer;
-    guint32 len = transfer->actual_length;
-
-    if (goodix_gm168_is_touch_event (buf, len)) {
-        self->bg_wait_lift_consumed = TRUE;
-        if (len >= GOODIX_GM168_TOUCH_PKT_LEN) {
-            guint16 ch0 = buf[11] | ((guint16)buf[12] << 8);
-            guint16 ch1 = buf[13] | ((guint16)buf[14] << 8);
-            guint16 ch2 = buf[15] | ((guint16)buf[16] << 8);
-            fp_dbg ("INIT_BG wait_lift: FDT touch ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
-            GM168_LOG_LIFT (&self->log, "BG-retry FDT touch ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
-        }
-    } else if (len >= GOODIX_GM168_TOUCH_PKT_LEN &&
-               buf[0] == GOODIX_GM168_PKT_CMD &&
-               buf[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP) {
-        fp_dbg ("INIT_BG wait_lift: FDT lift status=0x%02X — retrying BG capture",
-                buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
-        GM168_LOG_LIFT (&self->log, "✓ BG-retry FDT lift");
-        self->bg_waiting_lift = FALSE;
-        fpi_ssm_jump_to_state (transfer->ssm, INIT_SESSION);
+    if (rem_ms < GM168_INIT_BG_RETRY_MIN_BUDGET_MS ||
+        rem_ms <= (gint64) poll_ms + 50) {
+        gm168_fail_init_bg_budget (transfer->ssm, rem_ms);
         return;
-    } else {
-        fp_dbg ("INIT_BG wait_lift: draining non-FDT packet (type=0x%02X len=%u)",
-                len > 0 ? buf[0] : 0, len);
     }
 
     FpiUsbTransfer *t = fpi_usb_transfer_new (dev);
     fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN, GOODIX_GM168_EP_IN_SIZE);
     t->ssm = transfer->ssm;
     t->short_is_error = FALSE;
-    fpi_usb_transfer_submit (t, (guint) gm168_wait_lift_poll_ms (),
+    fpi_usb_transfer_submit (t, (guint) poll_ms,
                              self->io_cancellable, init_bg_wait_lift_cb, NULL);
 }
 
@@ -3505,18 +3829,24 @@ capture_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
 
         FpImage *base_img = fp_image_new (GM168_FRAME_W, GM168_FRAME_H);
 
-        /* Pre-stretch raw rank: ordering key for the final dual pick only.
-         * Uncalibrated 12-bit variance — never fed to GM168_QUALITY_THRESH. */
+        /* Pre-stretch raw rank: ordering key for dual selection and, when a
+         * background reference is present, a conservative pre-stretch signal
+         * floor (never compared against GM168_QUALITY_THRESH). */
         gfloat r = gm168_raw_rank (raw16, self->background,
                                    GM168_FRAME_W, GM168_FRAME_H);
 
         gm168_envelope_stretch (raw16, self->background,
                                 self->cal1, self->cal2, base_img->data,
                                 dump_dir ? &dump_ctx : NULL);
-        gfloat q = gm168_quality_metric (base_img->data);
-        /* A post-stretch rejected frame is unusable even when its raw
-         * variance is high. Keep it for the all-zero fallback, but never let
-         * its rank displace a usable candidate or win the dual selection. */
+        gfloat raw_q = gm168_quality_metric (base_img->data);
+        gfloat min_rank = (self->background != NULL) ? gm168_raw_rank_min () : 0.0f;
+        gboolean raw_ok = (self->background == NULL) ||
+                          gm168_raw_signal_ok (r, min_rank);
+        gfloat q = raw_ok ? raw_q : 0.0f;
+        /* A frame rejected by either the pre-stretch signal floor or the
+         * post-stretch gate is unusable even when the other metric is high.
+         * Keep it for the all-zero dual/error fallback, but force effective
+         * quality and rank to zero so weak noise is dropped/retried cleanly. */
         gfloat rank = gm168_effective_rank (q, r);
 
         /* NBIS cannot form a useful direction map from the native 80x64
@@ -3557,6 +3887,9 @@ capture_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
         gint64   elapsed = (now_us - self->capture_start_us) / 1000; /* ms */
         self->capture_attempt++;
 
+        if (!raw_ok)
+            fp_dbg ("quality-gate: attempt=%d pre-stretch reject raw_rank=%.1f < min_rank=%.1f (raw_q=%.2f -> q=0.00)",
+                    self->capture_attempt, r, min_rank, raw_q);
         fp_dbg ("quality-gate: attempt=%d quality=%.2f rank=%.1f raw_rank=%.1f elapsed=%lldms (thresh=%.1f)",
                 self->capture_attempt, q, rank, r, (long long)elapsed,
                 GM168_QUALITY_THRESH);
@@ -3671,6 +4004,8 @@ start_capture_ssm(FpDeviceGoodixGm168 *self)
 {
     if (!gm168_action_active (self))
         return;
+    gm168_invalidate_fast_path (self, "capture started");
+    self->settle_pending = FALSE;
     self->img_len = 0;
     g_byte_array_set_size(self->stitch_buf, 0);
     self->active_capture = TRUE;
@@ -3678,7 +4013,7 @@ start_capture_ssm(FpDeviceGoodixGm168 *self)
 
     gm168_ssm_deadline_set (self, GM168_CAPTURE_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), capture_run_state, CAP_NUM_STATES);
-    gm168_ssm_set_generation (self, ssm);
+    gm168_ssm_set_generation (self, ssm, GM168_SSM_CAPTURE);
     fpi_ssm_start (ssm, capture_completed);
 }
 static void
@@ -3686,8 +4021,10 @@ capture_after_settle_cb (FpDevice *dev, gpointer user_data)
 {
     FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (dev);
 
-    if (GPOINTER_TO_UINT (user_data) != self->generation ||
-        !gm168_action_active (self) || self->active_capture)
+    if (GPOINTER_TO_UINT (user_data) != self->generation)
+        return;
+    self->settle_pending = FALSE;
+    if (!gm168_action_active (self) || self->active_capture)
         return;
 
     /* Delay finger-present until a usable frame is actually submitted.
@@ -3720,6 +4057,7 @@ poll_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
 
         if (cls == GM168_USB_ERR_NO_DEVICE) {
             self->device_dead = TRUE;
+            gm168_invalidate_fast_path (self, "device removed during poll");
             g_error_free (error);
             fpi_image_device_session_error (
                 img_dev,
@@ -3738,31 +4076,65 @@ poll_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
             return;
         }
 
+        fp_dbg ("poll_cb: USB error: %s", error->message);
+        gm168_invalidate_fast_path (self, "poll USB error");
         fpi_image_device_session_error (img_dev, error);
         return;
     }
 
     gsize offset = 0;
-    while (offset + 4 <= transfer->actual_length) {
+    while (transfer->actual_length > 0 &&
+           offset + 4 <= (gsize) transfer->actual_length) {
         guint8 *packet = transfer->buffer + offset;
         guint16 inner_len = (guint16) packet[1] |
                             ((guint16) packet[2] << 8);
         gsize packet_len = 4 + (gsize) inner_len;
 
-        if (packet_len <= 4 || offset + packet_len > transfer->actual_length)
+        if (packet_len <= 4 ||
+            offset + packet_len > (gsize) transfer->actual_length) {
+            fp_dbg ("poll_cb: incomplete/malformed packet (type=0x%02x inner=%u "
+                    "offset=%zu actual_length=%lld)",
+                    packet[0], inner_len, offset,
+                    (long long) transfer->actual_length);
             break;
+        }
 
         process_rx_buffer_for_tls (self, packet, packet_len);
         if (goodix_gm168_is_touch_event (packet, packet_len)) {
+            guint16 ch0 = 0, ch1 = 0, ch2 = 0;
+            gint settle_ms = gm168_capture_settle_ms ();
+
+            gm168_read_fdt_channels (packet, &ch0, &ch1, &ch2);
+            fp_dbg ("poll_cb: FDT touch detected (len=%zu settle=%dms "
+                    "ch0=%u ch1=%u ch2=%u)",
+                    packet_len, settle_ms, ch0, ch1, ch2);
+            gm168_invalidate_fast_path (self, "FDT touch consumed");
             gm168_log_touch_divider (&self->log);
             gm168_clear_capture_candidates (self);
             self->capture_submitted = FALSE;
+            self->settle_pending = TRUE;
             fpi_device_add_timeout (
-                dev, gm168_capture_settle_ms (), capture_after_settle_cb,
+                dev, settle_ms, capture_after_settle_cb,
                 GUINT_TO_POINTER (self->generation), NULL);
             return;
         }
+        if (packet[0] == GOODIX_GM168_PKT_CMD && packet_len >= 8) {
+            fp_dbg ("poll_cb: non-touch A0 packet (len=%zu echo=0x%02x status=0x%02x)",
+                    packet_len,
+                    packet[GOODIX_GM168_TOUCH_ECHO_OFF],
+                    packet[GOODIX_GM168_TOUCH_STATUS_OFF]);
+        } else {
+            fp_dbg ("poll_cb: unexpected packet (type=0x%02x len=%zu)",
+                    packet[0], packet_len);
+        }
         offset += packet_len;
+    }
+
+    if (transfer->actual_length <= 0 ||
+        offset < (gsize) transfer->actual_length) {
+        fp_dbg ("poll_cb: empty or trailing transfer without touch "
+                "(actual_length=%lld parsed_offset=%zu)",
+                (long long) transfer->actual_length, offset);
     }
 
     if (gm168_action_active (self) && !self->active_capture)
@@ -3775,8 +4147,24 @@ start_polling(FpDeviceGoodixGm168 *self)
     if (!gm168_action_active (self)) return;
     /* Idempotent: poll_cb and dev_change_state can both invoke us. Without
      * this guard two concurrent in-flight transfers race on the same EP. */
-    if (self->poll_transfer != NULL) {
-        fp_dbg ("start_polling: already polling, skipping");
+    if (self->poll_transfer != NULL || self->settle_pending) {
+        fp_dbg ("start_polling: already polling or settling, skipping");
+        return;
+    }
+    if (self->init_touch_pending) {
+        gint settle_ms = gm168_capture_settle_ms ();
+
+        self->init_touch_pending = FALSE;
+        gm168_invalidate_fast_path (self, "pending INIT FDT touch");
+        fp_dbg ("start_polling: consuming pending FDT touch from INIT "
+                "(settle=%dms)", settle_ms);
+        gm168_log_touch_divider (&self->log);
+        gm168_clear_capture_candidates (self);
+        self->capture_submitted = FALSE;
+        self->settle_pending = TRUE;
+        fpi_device_add_timeout (
+            FP_DEVICE (self), settle_ms, capture_after_settle_cb,
+            GUINT_TO_POINTER (self->generation), NULL);
         return;
     }
 
@@ -3836,44 +4224,6 @@ gm168_quality_metric (const guint8 *img)
 
 // --- REARM STATE MACHINE ---
 
-enum rearm_states {
-    REARM_34_1 = 0,
-    REARM_34_1_ACK,
-    REARM_34_2,
-    REARM_34_2_ACK,
-    REARM_DELAY,
-    REARM_AE,
-    REARM_AE_ACK,
-    REARM_32,
-    REARM_32_ACK,
-    REARM_WAIT_LIFT,
-    REARM_NUM_STATES
-};
-
-// We store temporary data for rearm completion
-struct RearmData {
-    struct SsmData base;
-    GError  *err;
-    /* TRUE = quality-gate wants another capture: skip finger-off report,
-     * skip image_captured, just re-arm and start_capture_ssm again. */
-    gboolean retry;
-    /* TRUE = wait_lift_cb saw an FDT touch event (quick-tap), meaning
-     * the FDT fired and was consumed.  On timeout we must jump back to
-     * REARM_32 to re-arm FDT; without this start_polling listens on a
-     * dead FDT and the sensor appears frozen.                          */
-    gboolean consumed_touch;
-    /* Number of times wait_lift_cb has already jumped back to REARM_32.
-     * Capped at GM168_WAIT_LIFT_MAX_REARMS to break the residual-
-     * capacitance loop where FDT re-fires immediately after every re-arm. */
-    gint rearm32_count;
-    /* Set when cap is reached: re-arm FDT in REARM_32 then skip the
-     * wait_lift loop entirely.  Ensures polling starts with FDT armed. */
-    gboolean fdt_rearm_only;
-};
-
-_Static_assert (offsetof (struct RearmData, base) == 0,
-                "RearmData must start with SsmData");
-
 static void
 rearm_data_free (gpointer data)
 {
@@ -3883,16 +4233,65 @@ rearm_data_free (gpointer data)
     g_free (rd);
 }
 
+static void
+wait_lift_handle_finger_gone (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
+                              struct RearmData *rd, const char *reason)
+{
+    if (rd)
+        rd->wait_lift_in_progress = FALSE;
+
+    if (self->deinit_pending) {
+        fp_dbg ("wait_lift: %s with deinit_pending — completing REARM", reason);
+        fpi_ssm_next_state (ssm);
+        return;
+    }
+
+    if (rd && rd->consumed_touch) {
+        rd->consumed_touch = FALSE;
+        if (rd->rearm32_count < GM168_WAIT_LIFT_MAX_REARMS) {
+            rd->rearm32_count++;
+            fp_dbg ("wait_lift: FDT consumed — re-arming REARM_32 (retry %d/%d)",
+                    rd->rearm32_count, GM168_WAIT_LIFT_MAX_REARMS);
+            GM168_LOG_LIFT (&self->log, "✓ gone (FDT consumed) — re-arm");
+            fpi_ssm_jump_to_state (ssm, REARM_32);
+        } else {
+            /* Cap reached: FDT is currently consumed (disarmed).
+             * Must re-arm it before completing REARM, otherwise
+             * start_polling waits forever on a dead FDT.
+             * Set fdt_rearm_only so REARM_WAIT_LIFT skips the
+             * wait and completes immediately after REARM_32. */
+            fp_dbg ("wait_lift: FDT cap reached — re-arming FDT then completing");
+            GM168_LOG_LIFT (&self->log, "✓ gone (FDT cap — re-arm then done)");
+            rd->fdt_rearm_only = TRUE;
+            fpi_ssm_jump_to_state (ssm, REARM_32);
+        }
+        return;
+    }
+
+    GM168_LOG_LIFT (&self->log, "✓ finger gone");
+    fpi_ssm_next_state (ssm);
+}
 
 /* Submitted from REARM_WAIT_LIFT: re-listen while finger is present.
- * Advances SSM on timeout (finger gone) or explicit non-touch FDT packet. */
+ * Advances SSM on timeout (finger gone), explicit non-touch FDT packet, or
+ * deferred DEINIT cancellation. */
 static void
 wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *error)
 {
     FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (dev);
+    struct RearmData *rd;
+    gboolean was_in_progress;
 
     if (!gm168_ssm_callback_guard (self, transfer->ssm, error))
         return;
+
+    rd = fpi_ssm_get_data (transfer->ssm);
+    was_in_progress = (rd && rd->wait_lift_in_progress);
+    /* Clear wait_lift_in_progress before any helper that may call
+     * fpi_ssm_mark_failed(), which synchronously frees `rd`. */
+    if (rd)
+        rd->wait_lift_in_progress = FALSE;
+
     if (gm168_ssm_deadline_expired (self, transfer->ssm, "wait_lift")) {
         g_clear_error (&error);
         return;
@@ -3903,39 +4302,16 @@ wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GErro
         if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT)) {
             g_error_free (error);
             fp_dbg ("wait_lift: timeout — finger gone");
-            /* If we consumed a touch event (FDT fired for a quick-tap),
-             * the FDT is now disarmed.  Polling on a dead FDT means the
-             * sensor will never deliver another touch event — the driver
-             * appears frozen.  Jump back to REARM_32 to re-arm the FDT
-             * before completing REARM.                                   */
-            struct RearmData *rd = fpi_ssm_get_data (transfer->ssm);
-            if (rd && rd->consumed_touch) {
-                rd->consumed_touch = FALSE;
-                if (rd->rearm32_count < GM168_WAIT_LIFT_MAX_REARMS) {
-                    rd->rearm32_count++;
-                    fp_dbg ("wait_lift: FDT consumed — re-arming REARM_32 (retry %d/%d)",
-                            rd->rearm32_count, GM168_WAIT_LIFT_MAX_REARMS);
-                    GM168_LOG_LIFT (&self->log, "✓ gone (FDT consumed) — re-arm");
-                    fpi_ssm_jump_to_state (transfer->ssm, REARM_32);
-                } else {
-                    /* Cap reached: FDT is currently consumed (disarmed).
-                     * Must re-arm it before completing REARM, otherwise
-                     * start_polling waits forever on a dead FDT.
-                     * Set fdt_rearm_only so REARM_WAIT_LIFT skips the
-                     * wait and completes immediately after REARM_32.  */
-                    fp_dbg ("wait_lift: FDT cap reached — re-arming FDT then completing");
-                    GM168_LOG_LIFT (&self->log, "✓ gone (FDT cap — re-arm then done)");
-                    rd->fdt_rearm_only = TRUE;
-                    fpi_ssm_jump_to_state (transfer->ssm, REARM_32);
-                }
-            } else {
-                GM168_LOG_LIFT (&self->log, "✓ finger gone");
-                fpi_ssm_next_state (transfer->ssm);
-            }
+            wait_lift_handle_finger_gone (self, transfer->ssm, rd, "timeout");
             return;
         }
         if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-            /* fpi_ssm_mark_failed takes ownership of error — no need to free+alloc */
+            if (self->deinit_pending && was_in_progress) {
+                g_error_free (error);
+                fp_dbg ("wait_lift: aborted for deferred DEINIT — completing REARM");
+                fpi_ssm_next_state (transfer->ssm);
+                return;
+            }
             fpi_ssm_mark_failed (transfer->ssm, error);
             return;
         }
@@ -3944,44 +4320,43 @@ wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GErro
     }
 
     const guint8 *buf = transfer->buffer;
-    guint32 len = transfer->actual_length;
+    gsize len = transfer->actual_length > 0 ? (gsize) transfer->actual_length : 0;
 
     if (goodix_gm168_is_touch_event (buf, len)) {
+        guint16 ch0 = 0, ch1 = 0, ch2 = 0;
+
         /* Finger on sensor (or quick-tap): FDT just fired and was consumed
-         * by this read.  Set consumed_touch so the timeout path knows to
-         * re-arm FDT (REARM_32) before completing REARM.                 */
-        struct RearmData *rd = fpi_ssm_get_data (transfer->ssm);
-        if (rd) rd->consumed_touch = TRUE;
-        /* Log channel capacitance values so we can distinguish real touch
-         * from residual capacitance — bytes 11..22 of the 24-byte FDT pkt
-         * are 6 × uint16-LE channel readings.                             */
-        if (len >= GOODIX_GM168_TOUCH_PKT_LEN) {
-            guint16 ch0 = buf[11] | ((guint16)buf[12] << 8);
-            guint16 ch1 = buf[13] | ((guint16)buf[14] << 8);
-            guint16 ch2 = buf[15] | ((guint16)buf[16] << 8);
-            fp_dbg ("wait_lift: FDT touch  ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
-            GM168_LOG_LIFT (&self->log, "⚡ FDT touch  ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
-        } else {
-            GM168_LOG_LIFT (&self->log, "⚡ FDT consumed (short pkt len=%u)", len);
-        }
-    } else if (len >= GOODIX_GM168_TOUCH_PKT_LEN &&
-               buf[0] == GOODIX_GM168_PKT_CMD &&
-               buf[GOODIX_GM168_TOUCH_ECHO_OFF] == GOODIX_GM168_CMD_FDT_SETUP) {
-        /* FDT packet with non-touch status — explicit lift signal */
+         * by this read. Set consumed_touch so timeout/deinit knows FDT is disarmed. */
+        if (rd)
+            rd->consumed_touch = TRUE;
+        gm168_read_fdt_channels (buf, &ch0, &ch1, &ch2);
+        fp_dbg ("wait_lift: FDT touch  ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
+        GM168_LOG_LIFT (&self->log, "⚡ FDT touch  ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
+    } else if (gm168_is_fdt_non_touch_pkt (buf, len)) {
         fp_dbg ("wait_lift: FDT lift  status=0x%02X", buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
-        GM168_LOG_LIFT (&self->log, "✓ FDT lift  status=0x%02X", buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
-        fpi_ssm_next_state (transfer->ssm);
+        GM168_LOG_LIFT (&self->log, "✓ FDT lift  status=0x%02X",
+                        buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
+        wait_lift_handle_finger_gone (self, transfer->ssm, rd, "FDT lift");
         return;
     } else {
-        /* Some other packet (FINAL ACK, B0, etc.) — drain and re-listen */
-        fp_dbg ("wait_lift: draining non-FDT packet (type=0x%02X len=%u)",
+        fp_dbg ("wait_lift: draining non-FDT packet (type=0x%02X len=%zu)",
                 len > 0 ? buf[0] : 0, len);
+    }
+
+    if (self->deinit_pending) {
+        if (rd)
+            rd->wait_lift_in_progress = FALSE;
+        fp_dbg ("wait_lift: packet processed with deinit_pending — completing REARM");
+        fpi_ssm_next_state (transfer->ssm);
+        return;
     }
 
     FpiUsbTransfer *t = fpi_usb_transfer_new (dev);
     fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN, GOODIX_GM168_EP_IN_SIZE);
     t->ssm = transfer->ssm;
     t->short_is_error = FALSE;
+    if (rd)
+        rd->wait_lift_in_progress = TRUE;
     fpi_usb_transfer_submit (t, (guint) gm168_wait_lift_poll_ms (),
                              self->io_cancellable, wait_lift_cb, NULL);
 }
@@ -4046,17 +4421,13 @@ rearm_run_state (FpiSsm *ssm, FpDevice *dev)
         case REARM_WAIT_LIFT:
             {
                 struct RearmData *rd = fpi_ssm_get_data (ssm);
-                if (rd && rd->retry) {
-                    /* Quality-gate retry: finger is deliberately kept on.
-                     * Skip lift-wait so we go directly to another capture. */
-                    fpi_ssm_next_state (ssm);
-                    break;
-                }
-                if (rd && rd->fdt_rearm_only) {
-                    /* FDT cap was reached: REARM_32 just re-armed the FDT.
-                     * Complete REARM immediately — polling will fire on the
-                     * next real touch without waiting here. */
-                    GM168_LOG_LIFT (&self->log, "✓ FDT re-armed, completing REARM");
+                if (gm168_should_skip_wait_lift (self->deinit_pending,
+                                                 rd && rd->retry,
+                                                 rd && rd->fdt_rearm_only)) {
+                    if (self->deinit_pending)
+                        fp_dbg ("REARM_WAIT_LIFT: deinit_pending — skipping lift wait");
+                    else if (rd && rd->fdt_rearm_only)
+                        GM168_LOG_LIFT (&self->log, "✓ FDT re-armed, completing REARM");
                     fpi_ssm_next_state (ssm);
                     break;
                 }
@@ -4066,6 +4437,8 @@ rearm_run_state (FpiSsm *ssm, FpDevice *dev)
                 fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN, GOODIX_GM168_EP_IN_SIZE);
                 t->ssm = ssm;
                 t->short_is_error = FALSE;
+                if (rd)
+                    rd->wait_lift_in_progress = TRUE;
                 fpi_usb_transfer_submit (t, (guint) gm168_wait_lift_poll_ms (),
                                          self->io_cancellable, wait_lift_cb, NULL);
             }
@@ -4089,21 +4462,43 @@ rearm_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
     gm168_trace_ssm_done (&self->trace, "REARM");
     self->ssm_deadline_us = 0;
     self->rearm_active = FALSE;
+    if (self->rearm_ssm == ssm)
+        self->rearm_ssm = NULL;
+    if (rd)
+        rd->wait_lift_in_progress = FALSE;
+
+    if (self->device_dead && !error)
+        error = fpi_device_error_new (FP_DEVICE_ERROR_REMOVED);
 
     /* A successful early match can make the client cancel while REARM is
-     * still running. Now that FDT restoration reached a terminal state,
-     * execute the deferred teardown instead of leaking a dead fast path. */
+     * still running. Execute deferred teardown once REARM exits, preserving
+     * fast-path reuse only when FDT is cleanly armed and unconsumed. */
     if (self->deinit_pending) {
-        fp_dbg ("REARM terminal — running deferred DEINIT");
+        gboolean had_error = (error != NULL || self->device_dead ||
+                              (rd && rd->err != NULL));
+        gboolean preserve = gm168_rearm_preserves_fast_path (
+            had_error,
+            rd ? rd->consumed_touch : TRUE,
+            rd ? rd->fdt_disarmed_at_cap : TRUE,
+            self->suspend_invalidated);
+
+        self->fast_path_valid = preserve;
+        if (!preserve)
+            fp_dbg ("REARM terminal with deinit_pending — fast path invalidated "
+                    "(err=%d cap_err=%d dead=%d consumed=%d cap=%d suspend=%d)",
+                    error != NULL, (rd && rd->err != NULL), self->device_dead,
+                    rd ? rd->consumed_touch : 1,
+                    rd ? rd->fdt_disarmed_at_cap : 1,
+                    self->suspend_invalidated);
+        else
+            fp_dbg ("REARM terminal — running deferred DEINIT (fast path preserved)");
         g_clear_error (&error);
         gm168_dev_deactivate_now (self);
         return;
     }
 
-    if (self->device_dead && !error)
-        error = fpi_device_error_new (FP_DEVICE_ERROR_REMOVED);
-
     if (error) {
+        gm168_invalidate_fast_path (self, "REARM failed");
         if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             gm168_clear_capture_candidates (self);
             g_error_free (error);
@@ -4139,12 +4534,31 @@ rearm_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
      * frame for quality-gate. Skip finger-off + submit; just relaunch
      * the capture SSM. */
     if (rd->retry) {
+        gm168_invalidate_fast_path (self, "REARM quality-gate retry");
         fp_dbg ("quality-gate: retry capture (attempt %d)",
                 self->capture_attempt);
         if (gm168_action_active (self))
             start_capture_ssm (self);
         return;
     }
+
+    if (rd->fdt_disarmed_at_cap || rd->consumed_touch) {
+        gm168_invalidate_fast_path (self, "REARM ended with disarmed FDT");
+        fp_warn ("REARM completed with disarmed FDT (cap=%d consumed=%d) — escalating to RECOVER",
+                 rd->fdt_disarmed_at_cap, rd->consumed_touch);
+        GM168_LOG_ERR (&self->log, "REARM FDT disarmed — escalating to RECOVER");
+        GError *capture_error = g_steal_pointer (&rd->err);
+        if (!gm168_action_active (self)) {
+            g_clear_error (&capture_error);
+            return;
+        }
+        start_recover_ssm (self, capture_error);
+        return;
+    }
+
+    self->fast_path_valid = gm168_rearm_preserves_fast_path (
+        rd->err != NULL, rd->consumed_touch, rd->fdt_disarmed_at_cap,
+        self->suspend_invalidated);
 
     /* Normal submit path — log REARM completion and stage result. */
     {
@@ -4189,10 +4603,12 @@ start_rearm_ssm(FpDeviceGoodixGm168 *self, GError *enroll_err)
     gm168_ssm_deadline_set (self, GM168_REARM_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), rearm_run_state, REARM_NUM_STATES);
     struct RearmData *rd = g_malloc0(sizeof(struct RearmData));
+    rd->base.kind = GM168_SSM_REARM;
     rd->base.generation = self->generation;
     rd->err = enroll_err;
     rd->retry = FALSE;
     fpi_ssm_set_data(ssm, rd, rearm_data_free);
+    self->rearm_ssm = ssm;
     self->rearm_active = TRUE;
     fpi_ssm_start (ssm, rearm_completed);
 }
@@ -4211,9 +4627,11 @@ start_rearm_retry_ssm(FpDeviceGoodixGm168 *self)
     gm168_ssm_deadline_set (self, GM168_REARM_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), rearm_run_state, REARM_NUM_STATES);
     struct RearmData *rd = g_malloc0(sizeof(struct RearmData));
+    rd->base.kind = GM168_SSM_REARM;
     rd->base.generation = self->generation;
     rd->retry = TRUE;
     fpi_ssm_set_data(ssm, rd, rearm_data_free);
+    self->rearm_ssm = ssm;
     self->rearm_active = TRUE;
     fpi_ssm_start (ssm, rearm_completed);
 }
@@ -4227,37 +4645,12 @@ start_rearm_retry_ssm(FpDeviceGoodixGm168 *self)
 //   * skip BG×5 — cached background reused (no fresh dark capture)
 //
 // Sequence: 0x60 SESSION_INIT → 0xAE ARM → 0x32 FDT → REARM chain
-// (34 / 34 / 1500 ms / AE / 32) → sensor back in touch-wait state.
+// (34 / 34 / 150 ms / AE / 32) → optional RECOVER_WAIT_LIFT → sensor back in
+// touch-wait state.
 //
 // Triggered from rearm_completed when REARM itself fails. If RECOVER
 // fails too, the error surfaces to libfprint (image_device_session_error)
 // — beyond this point we'd need full reinit (G6, TLS re-handshake).
-enum recover_states {
-    RECOVER_SESSION = 0,
-    RECOVER_SESSION_ACK,
-    RECOVER_ARM,
-    RECOVER_ARM_ACK,
-    RECOVER_FDT,
-    RECOVER_FDT_ACK,
-    RECOVER_34_1,
-    RECOVER_34_1_ACK,
-    RECOVER_34_2,
-    RECOVER_34_2_ACK,
-    RECOVER_DELAY,
-    RECOVER_AE,
-    RECOVER_AE_ACK,
-    RECOVER_32,
-    RECOVER_32_ACK,
-    RECOVER_NUM_STATES
-};
-
-struct RecoverData {
-    struct SsmData base;
-    GError *capture_error;
-};
-
-_Static_assert (offsetof (struct RecoverData, base) == 0,
-                "RecoverData must start with SsmData");
 
 static void
 recover_data_free (gpointer data)
@@ -4266,6 +4659,103 @@ recover_data_free (gpointer data)
 
     g_clear_error (&rd->capture_error);
     g_free (rd);
+}
+
+static void
+gm168_recover_rearm_or_fail (FpDeviceGoodixGm168 *self, FpiSsm *ssm,
+                             struct RecoverData *rd, gint poll_ms, gint64 rem_ms)
+{
+    gint64 min_budget = (gint64) poll_ms + 300;
+
+    if (rd && rd->consumed_touch) {
+        rd->consumed_touch = FALSE;
+        if (gm168_init_bg_can_rearm (rd->rearm32_count,
+                                     GM168_WAIT_LIFT_MAX_REARMS,
+                                     rem_ms, min_budget)) {
+            rd->rearm32_count++;
+            fp_dbg ("RECOVER wait_lift: FDT consumed — re-arming RECOVER_32 (%d/%d, rem=%lldms)",
+                    rd->rearm32_count, GM168_WAIT_LIFT_MAX_REARMS,
+                    (long long) rem_ms);
+            fpi_ssm_jump_to_state (ssm, RECOVER_32);
+        } else if (rem_ms < min_budget) {
+            fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
+                FP_DEVICE_ERROR_GENERAL,
+                "Sensor FDT remained triggered during recovery — remove finger from sensor"));
+        } else {
+            fp_dbg ("RECOVER wait_lift: FDT cap reached — re-arming FDT then completing");
+            rd->fdt_rearm_only = TRUE;
+            fpi_ssm_jump_to_state (ssm, RECOVER_32);
+        }
+        return;
+    }
+
+    fpi_ssm_next_state (ssm);
+}
+
+static void
+recover_wait_lift_cb (FpiUsbTransfer *transfer, FpDevice *dev,
+                      gpointer user_data, GError *error)
+{
+    FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (dev);
+    struct RecoverData *rd;
+    gint poll_ms = gm168_wait_lift_poll_ms ();
+    gint64 rem_ms;
+
+    if (!gm168_ssm_callback_guard (self, transfer->ssm, error))
+        return;
+    if (gm168_ssm_deadline_expired (self, transfer->ssm, "RECOVER_WAIT_LIFT")) {
+        g_clear_error (&error);
+        return;
+    }
+
+    rd = fpi_ssm_get_data (transfer->ssm);
+    rem_ms = gm168_ssm_remaining_ms (self);
+
+    if (error) {
+        if (gm168_handle_fatal_usb_error (self, transfer->ssm, &error, "recover_wait_lift_cb"))
+            return;
+        if (g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT)) {
+            g_error_free (error);
+            gm168_recover_rearm_or_fail (self, transfer->ssm, rd, poll_ms, rem_ms);
+            return;
+        }
+        fpi_ssm_mark_failed (transfer->ssm, error);
+        return;
+    }
+
+    const guint8 *buf = transfer->buffer;
+    gsize len = transfer->actual_length > 0 ? (gsize) transfer->actual_length : 0;
+
+    if (goodix_gm168_is_touch_event (buf, len)) {
+        guint16 ch0 = 0, ch1 = 0, ch2 = 0;
+
+        if (rd)
+            rd->consumed_touch = TRUE;
+        gm168_read_fdt_channels (buf, &ch0, &ch1, &ch2);
+        fp_dbg ("RECOVER wait_lift: FDT touch ch0=%u ch1=%u ch2=%u", ch0, ch1, ch2);
+    } else if (gm168_is_fdt_non_touch_pkt (buf, len)) {
+        fp_dbg ("RECOVER wait_lift: FDT lift status=0x%02X",
+                buf[GOODIX_GM168_TOUCH_STATUS_OFF]);
+        gm168_recover_rearm_or_fail (self, transfer->ssm, rd, poll_ms, rem_ms);
+        return;
+    } else {
+        fp_dbg ("RECOVER wait_lift: draining non-FDT packet (type=0x%02X len=%zu)",
+                len > 0 ? buf[0] : 0, len);
+    }
+
+    if (rem_ms <= (gint64) poll_ms + 300) {
+        fpi_ssm_mark_failed (transfer->ssm, fpi_device_error_new_msg (
+            FP_DEVICE_ERROR_GENERAL,
+            "Sensor FDT remained triggered during recovery — remove finger from sensor"));
+        return;
+    }
+
+    FpiUsbTransfer *t = fpi_usb_transfer_new (dev);
+    fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN, GOODIX_GM168_EP_IN_SIZE);
+    t->ssm = transfer->ssm;
+    t->short_is_error = FALSE;
+    fpi_usb_transfer_submit (t, (guint) poll_ms,
+                             self->io_cancellable, recover_wait_lift_cb, NULL);
 }
 
 static void
@@ -4340,6 +4830,43 @@ recover_run_state (FpiSsm *ssm, FpDevice *dev)
         case RECOVER_32_ACK:
             async_recv_ack (ssm, dev, GM168_USB_RX_TIMEOUT_MS);
             break;
+        case RECOVER_WAIT_LIFT:
+            {
+                struct RecoverData *rd = fpi_ssm_get_data (ssm);
+                gint poll_ms;
+                gint64 rem_ms;
+
+                if (!rd || !rd->consumed_touch ||
+                    rd->capture_error != NULL || rd->fdt_rearm_only) {
+                    fpi_ssm_next_state (ssm);
+                    break;
+                }
+                if (self->deactivating) {
+                    fpi_ssm_mark_failed (ssm, g_error_new_literal (
+                        G_IO_ERROR, G_IO_ERROR_CANCELLED, "RECOVER cancelled"));
+                    break;
+                }
+                poll_ms = gm168_wait_lift_poll_ms ();
+                rem_ms = gm168_ssm_remaining_ms (self);
+                if (rem_ms <= (gint64) poll_ms + 300) {
+                    fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (
+                        FP_DEVICE_ERROR_GENERAL,
+                        "Sensor FDT remained triggered during recovery — remove finger from sensor"));
+                    break;
+                }
+                fp_dbg ("RECOVER wait_lift: FDT consumed — watching for lift (rearm %d/%d)",
+                        rd->rearm32_count, GM168_WAIT_LIFT_MAX_REARMS);
+                GM168_LOG_LIFT (&self->log, "RECOVER watching…");
+                FpiUsbTransfer *t = fpi_usb_transfer_new (dev);
+                fpi_usb_transfer_fill_bulk (t, GOODIX_GM168_EP_IN,
+                                            GOODIX_GM168_EP_IN_SIZE);
+                t->ssm = ssm;
+                t->short_is_error = FALSE;
+                fpi_usb_transfer_submit (t, (guint) poll_ms,
+                                         self->io_cancellable,
+                                         recover_wait_lift_cb, NULL);
+            }
+            break;
         default:
             g_assert_not_reached ();
     }
@@ -4365,6 +4892,7 @@ recover_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
     gm168_clear_capture_candidates (self);
 
     if (error) {
+        gm168_invalidate_fast_path (self, "RECOVER failed");
         if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
             g_error_free (error);
             return;
@@ -4378,12 +4906,27 @@ recover_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
     }
 
     if (rd->capture_error) {
+        gm168_invalidate_fast_path (self, "RECOVER surfacing capture error");
         fpi_image_device_session_error (
             img_dev, g_steal_pointer (&rd->capture_error));
         return;
     }
 
-    fp_dbg ("RECOVER OK — sensor back to touch-wait");
+    if (rd->fdt_disarmed_at_cap || rd->consumed_touch) {
+        gm168_invalidate_fast_path (self, "RECOVER ended with disarmed FDT");
+        fp_warn ("RECOVER completed with disarmed FDT — failing session");
+        GM168_LOG_ERR (&self->log, "RECOVER failed: FDT disarmed");
+        self->capture_submitted = FALSE;
+        fpi_image_device_session_error (
+            img_dev, fpi_device_error_new_msg (
+                FP_DEVICE_ERROR_GENERAL,
+                "Sensor FDT remained triggered during recovery — remove finger from sensor"));
+        return;
+    }
+
+    self->fast_path_valid = !self->suspend_invalidated;
+    fp_dbg ("RECOVER OK — sensor back to touch-wait (fast_path_valid=%d)",
+            self->fast_path_valid);
     GM168_LOG_RECOV (&self->log, "✓ sensor recovered");
 
     if (self->capture_submitted) {
@@ -4411,6 +4954,7 @@ start_recover_ssm (FpDeviceGoodixGm168 *self, GError *capture_error)
     gm168_ssm_deadline_set (self, GM168_RECOVER_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), recover_run_state, RECOVER_NUM_STATES);
     struct RecoverData *rd = g_new0 (struct RecoverData, 1);
+    rd->base.kind = GM168_SSM_RECOVER;
     rd->base.generation = self->generation;
     rd->capture_error = capture_error;
     fpi_ssm_set_data (ssm, rd, recover_data_free);
@@ -4429,7 +4973,8 @@ action_cancelled_cb (GCancellable *cancellable, gpointer user_data)
     /* Keep the post-capture FDT restoration alive. dev_deactivate() will
      * defer DEINIT on the same predicate and cancel this cancellable as soon
      * as REARM completes. All other cancellation paths stay immediate. */
-    if (gm168_should_drain_rearm (self->rearm_active, self->device_dead)) {
+    if (gm168_should_drain_rearm (self->rearm_active, self->device_dead) &&
+        !self->suspend_invalidated) {
         fp_dbg ("action cancelled — draining REARM before DEINIT");
         return;
     }
@@ -4458,7 +5003,11 @@ static void dev_activate (FpImageDevice *dev)
     self->activation_pending = TRUE;
     self->deactivating  = FALSE;
     self->rearm_active = FALSE;
+    self->rearm_ssm = NULL;
     self->deinit_pending = FALSE;
+    self->init_touch_pending = FALSE;
+    self->settle_pending = FALSE;
+    gboolean was_device_dead = self->device_dead;
     if (self->device_dead && self->tls.ssl)
         goodix_gm168_tls_deinit (&self->tls);
     self->device_dead   = FALSE; /* G3 */
@@ -4511,7 +5060,33 @@ static void dev_activate (FpImageDevice *dev)
      * entirely. After the previous capture's REARM the sensor is in
      * touch-wait state; change_state(AWAIT_FINGER_ON) will start polling
      * and we're ready immediately.                                       */
-    if (self->tls.ssl != NULL && self->tls_done && self->background != NULL) {
+    gint64 cur_sleep_offset_ms = 0;
+    gboolean suspend_detected = self->suspend_invalidated;
+    if (self->hw_sleep_offset_valid) {
+        if (!gm168_read_sleep_offset_ms (&cur_sleep_offset_ms)) {
+            suspend_detected = TRUE;
+            fp_warn ("dev_activate: clock_gettime failed — forcing slow-path reinit");
+        } else if (gm168_suspend_gap_detected (TRUE,
+                                               self->hw_sleep_offset_ms,
+                                               cur_sleep_offset_ms,
+                                               GM168_SUSPEND_JUMP_MS)) {
+            unsigned long long gap_ms =
+                (unsigned long long) ((guint64) cur_sleep_offset_ms -
+                                      (guint64) self->hw_sleep_offset_ms);
+            suspend_detected = TRUE;
+            fp_warn ("dev_activate: system suspend detected (+%llu ms sleep gap) — invalidating fast path",
+                     gap_ms);
+            GM168_LOG_INIT (&self->log, "⚠ suspend (+%llu ms) — reinit", gap_ms);
+        }
+    }
+    if (suspend_detected)
+        gm168_invalidate_fast_path (self, "suspend/resume detected");
+
+    if (gm168_can_use_fast_path (self->tls.ssl != NULL && self->tls_done,
+                                 self->background != NULL,
+                                 self->fast_path_valid,
+                                 was_device_dead,
+                                 suspend_detected)) {
         fp_dbg ("dev_activate: fast path — TLS+BG cached, skipping init");
         self->log_stage_count = 0;
         GM168_LOG_INIT (&self->log, "▶ fast path — TLS+BG cached");
@@ -4520,8 +5095,13 @@ static void dev_activate (FpImageDevice *dev)
     }
 
     /* SLOW PATH — full init. Either first activate or recovery from a
-     * teardown (dev_close, error path). Free any half-initialised TLS
+     * teardown (dev_close, error path, suspend/resume). Free any half-initialised TLS
      * first.                                                              */
+    self->fast_path_valid         = FALSE;
+    self->suspend_invalidated     = FALSE;
+    self->hw_sleep_offset_valid   = FALSE;
+    self->hw_sleep_offset_ms      = 0;
+    self->init_touch_pending      = FALSE;
     self->tls_retry               = 0;
     self->bg_frames_captured      = 0;
     self->bg_retry_count          = 0;
@@ -4529,6 +5109,7 @@ static void dev_activate (FpImageDevice *dev)
     self->bg_wait_lift_consumed   = FALSE;
     self->bg_wait_lift_rearm32    = 0;
     self->bg_wait_lift_rearm_only = FALSE;
+    self->bg_wait_lift_quiet_polls = 0;
     OPENSSL_cleanse (goodix_gm168_psk, sizeof (goodix_gm168_psk));
     GError *psk_error = NULL;
     self->psk_loaded = gm168_load_psk_from_file (&psk_error);
@@ -4585,7 +5166,7 @@ static void dev_activate (FpImageDevice *dev)
     GM168_LOG_INIT (&self->log, "▶ full init");
     gm168_ssm_deadline_set (self, GM168_INIT_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (dev), init_run_state, INIT_NUM_STATES);
-    gm168_ssm_set_generation (self, ssm);
+    gm168_ssm_set_generation (self, ssm, GM168_SSM_INIT);
     fpi_ssm_start (ssm, init_completed);
 }
 
@@ -4594,6 +5175,9 @@ gm168_dev_deactivate_now (FpDeviceGoodixGm168 *self)
 {
     self->deinit_pending = FALSE;
     self->rearm_active = FALSE;
+    self->rearm_ssm = NULL;
+    self->init_touch_pending = FALSE;
+    self->settle_pending = FALSE;
     self->generation++;
     self->deactivating = TRUE;
     /* No callback can still legitimately consume this generation's recovery
@@ -4635,7 +5219,7 @@ gm168_dev_deactivate_now (FpDeviceGoodixGm168 *self)
 
     gm168_ssm_deadline_set (self, GM168_DEINIT_DEADLINE_MS);
     FpiSsm *ssm = fpi_ssm_new (FP_DEVICE (self), deinit_run_state, DEINIT_NUM_STATES);
-    gm168_ssm_set_generation (self, ssm);
+    gm168_ssm_set_generation (self, ssm, GM168_SSM_DEINIT);
     fpi_ssm_start (ssm, deinit_completed);
 }
 
@@ -4643,17 +5227,55 @@ static void dev_deactivate (FpImageDevice *dev)
 {
     FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (dev);
 
-    if (gm168_should_drain_rearm (self->rearm_active, self->device_dead)) {
-        /* Do not bump generation, clear capture state, or cancel USB yet.
-         * rearm_completed() calls gm168_dev_deactivate_now() on every
-         * success/error/watchdog exit. */
+    if (gm168_should_drain_rearm (self->rearm_active, self->device_dead) &&
+        !self->suspend_invalidated) {
+        struct RearmData *rd = self->rearm_ssm
+            ? fpi_ssm_get_data (self->rearm_ssm)
+            : NULL;
+
+        /* Do not bump generation, clear capture state, or cancel USB yet
+         * unless REARM is already blocked in REARM_WAIT_LIFT. */
         self->deinit_pending = TRUE;
         disconnect_action_cancellable (self);
-        fp_dbg ("deactivate requested during REARM — DEINIT deferred");
+        if (gm168_should_abort_wait_lift_now (self->rearm_active,
+                                              self->device_dead,
+                                              rd && rd->wait_lift_in_progress)) {
+            fp_dbg ("deactivate during REARM_WAIT_LIFT — aborting wait_lift immediately");
+            if (self->io_cancellable)
+                g_cancellable_cancel (self->io_cancellable);
+        } else {
+            fp_dbg ("deactivate requested during REARM — DEINIT deferred");
+        }
         return;
     }
 
     gm168_dev_deactivate_now (self);
+}
+
+static void
+gm168_suspend (FpDevice *device)
+{
+    FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (device);
+
+    self->suspend_invalidated = TRUE;
+    gm168_invalidate_fast_path (self, "system suspend");
+    if (self->deinit_pending && self->io_cancellable)
+        g_cancellable_cancel (self->io_cancellable);
+
+    fpi_device_suspend_complete (
+        device, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
+}
+
+static void
+gm168_resume (FpDevice *device)
+{
+    FpDeviceGoodixGm168 *self = FPI_DEVICE_GOODIX_GM168 (device);
+
+    self->suspend_invalidated = TRUE;
+    gm168_invalidate_fast_path (self, "system resume");
+
+    fpi_device_resume_complete (
+        device, fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED));
 }
 
 static void dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
@@ -4724,6 +5346,8 @@ static void dev_open (FpImageDevice *dev)
 
     fp_dbg ("goodix-gm168: latency tuning: wait_lift_poll=%dms capture_settle=%dms",
             gm168_wait_lift_poll_ms (), gm168_capture_settle_ms ());
+    fp_dbg ("goodix-gm168: pre-stretch raw rank min = %.1f (0 disables)",
+            gm168_raw_rank_min ());
 
     GError *error = NULL;
     g_usb_device_claim_interface (
@@ -4802,6 +5426,8 @@ static void fpi_device_goodix_gm168_class_init (FpDeviceGoodixGm168Class *klass)
    * heating"), blocking the user for minutes for no real reason.
    * Setting hot_seconds = -1 disables the model entirely.               */
   dev_class->temp_hot_seconds = -1;
+  dev_class->suspend = gm168_suspend;
+  dev_class->resume = gm168_resume;
 
   img_class->img_open = dev_open;
   img_class->img_close = dev_close;

@@ -8,7 +8,7 @@ body:
       value: |
         ### Community Device Validation
         Testing on independent hardware is the most valuable contribution to this driver!
-        Please read [CONTRIBUTING.md](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.md) before submitting.
+        Please read the contribution guide before submitting: [English](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.md) | [Русский](https://github.com/mrcook1e-ai/goodix-gm168sec/blob/main/CONTRIBUTING.ru.md).
 
   - type: input
     id: laptop_model

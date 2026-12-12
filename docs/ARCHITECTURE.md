@@ -45,7 +45,7 @@ flowchart TB
 
     PROTO <--> USB
     USB <--> SENSOR
-    DRV -. "read psk.bin / optional cal<br/>write optional fdt_thresholds.bin" .-> STATEDIR
+    DRV -. "read psk.bin / cal / fdt_thresholds.bin<br/>write fdt_thresholds.bin if GOODIX_GM168_DIR set" .-> STATEDIR
     RECOV -. "in-memory key only<br/>(no disk or USB I/O)" .-> TLS
 ```
 
@@ -53,11 +53,11 @@ flowchart TB
 
 | Component | Source Files | Responsibility | External Dependencies |
 |---|---|---|---|
-| **Driver Core** | `driver/goodix_gm168.c`, `driver/gm168_frame_layout.h` | `FpImageDevice` lifecycle, `INIT`/`CAP`/`REARM`/`RECOVER`/`DEINIT` SSMs, polling, packed frame decoding/layout, preprocessing, quality gate, dual capture, early capture submission overlapped with `REARM`, zero-quality false-touch drop, state file loading | GLib, `GUsb`, `FpiSsm`, OpenSSL `OPENSSL_cleanse`/`CRYPTO_memcmp` |
+| **Driver Core** | `driver/goodix_gm168.c`, `driver/gm168_frame_layout.h` | `FpImageDevice` lifecycle, `INIT`/`CAP`/`REARM`/`RECOVER`/`DEINIT` SSMs (with `Gm168SsmKind` tags and `RECOVER_WAIT_LIFT`), `gm168_suspend`/`gm168_resume` hooks and `CLOCK_BOOTTIME - CLOCK_MONOTONIC` jump check for fast-path invalidation, `ack_cb()` `0x32/0x02` FDT touch handling, `poll_cb()` diagnostics, packed frame decoding/layout, preprocessing, quality gate, dual capture, early capture submission overlapped with `REARM`, zero-quality false-touch drop, state file loading | GLib, `GUsb`, `FpiSsm`, OpenSSL `OPENSSL_cleanse`/`CRYPTO_memcmp` |
 | **Protocol Codec** | `driver/goodix_proto.c`, `driver/goodix_proto.h` | `0xA0`/`0xB0`/`0xB2` packet encode/decode, header & body checksums, touch packet matcher, static Windows-captured register/FDT payloads, runtime `goodix_gm168_psk[32]` buffer | GLib |
 | **TLS Adapter** | `driver/goodix_tls.c`, `driver/goodix_tls.h` | OpenSSL 3 TLS 1.2 server (`PSK-AES128-CBC-SHA256`), `AF_UNIX` `socketpair` bridge, handshake thread, `GMainContext` completion source | OpenSSL 3 (`>= 3.0, < 4.0`), POSIX sockets, `pthread` |
 | **PSK Recovery** | `driver/gm168_psk_recovery.c`, `driver/gm168_psk_recovery.h` | Pure buffer-only DPAPI v1 total-length parser, `0xbb010003` TLV validator, `SecWhiteEncrypt` root/IV/AES-128-CBC/HMAC-SHA256 decrypt, `0xE4` reply validators | OpenSSL 3 (`EVP`, `HMAC`, `CRYPTO_memcmp`, `OPENSSL_cleanse`), GLib |
-| **Support Headers** | `driver/gm168_lifecycle.h`, `driver/gm168_timeouts.h`, `driver/gm168_usb_errors.h`, `driver/gm168_trace.h`, `driver/gm168_log.{c,h}` | Cancellation-drain predicate, compile-time-asserted timing/deadline constants, USB error classification, opt-in `[TRACE]` measurements, opt-in `$GM168_LOG_DIR` session text logs | GLib, `GUsb` |
+| **Support Headers** | `driver/gm168_lifecycle.h`, `driver/gm168_capture_policy.h`, `driver/gm168_timeouts.h`, `driver/gm168_usb_errors.h`, `driver/gm168_trace.h`, `driver/gm168_log.{c,h}` | Cancellation-drain, `REARM_WAIT_LIFT` fast-drain, suspend-gap/fast-path validity, and `INIT_BG` budget predicates; pure capture-selection policy (dual-frame pick, block-local `gm168_raw_rank()`, pre-stretch `gm168_raw_signal_ok()` floor); compile-time-asserted timing/deadline constants; USB error classification; opt-in `[TRACE]` measurements; opt-in `$GM168_LOG_DIR` session text logs | GLib, `GUsb` |
 | **SIGFM Subsystem** | `patches/libfprint-v1.94.100-integration.patch` (`libfprint/sigfm/*`, `fpi-image.c`, `fpi-print.c`, `fp-print.c`, `fp-image-device.c`, `fpi-image-device.c`) | SIFT keypoint extraction, tiled coverage, reciprocal Lowe filtering + RANSAC partial-affine verification, deferred deactivation, empty-gallery `IDENTIFY` short-circuit, `SGFM` v1 serialization, `FP3` integration, enroll anti-dup, verify auto-retry | OpenCV 4 (`core`, `features2d`, `calib3d`), GLib `GTask` |
 
 ## Activation-to-Verify Data Flow
@@ -78,9 +78,9 @@ sequenceDiagram
     Drv->>Drv: Load optional calibration & FDT thresholds
     Drv->>Drv: gm168_load_psk_from_file()<br/>(fail closed on unreadable/wrong-size psk.bin)
 
-    alt Fast path: tls.ssl != NULL && tls_done && background != NULL
+    alt Fast path: gm168_can_use_fast_path(tls_ready, bg_ready, fast_path_valid, was_device_dead, suspend_detected)
         Drv-->>Core: gm168_activate_complete(NULL)
-    else Slow path: full initialization
+    else Slow path: full initialization (cold start, error teardown, or suspend/resume gap >= 1000 ms)
         Drv->>Usb: USB release + reset + claim (clear stale MCU TLS)
         Drv->>Tls: goodix_gm168_tls_init() (create socketpair + pthread SSL_accept)
         Drv->>Usb: INIT: 0x11 WakeUp -> 0x60 Reset -> 0x20 Version
@@ -106,7 +106,7 @@ sequenceDiagram
     Core->>Drv: dev_change_state(AWAIT_FINGER_ON) -> start_polling()
     User->>Usb: Touch capacitive sensor
     Usb-->>Drv: A0 touch packet (echo=0x32, status=0x02)
-    Drv->>Drv: Wait capture settle delay (220ms default, retuned 150->220 provisional)
+    Drv->>Drv: Wait capture settle delay (150 ms default; $GM168_CAPTURE_SETTLE_MS)
     Drv->>Usb: CAP dual capture (#1 + #2 via 0x20 + B2 decrypt)
     Drv->>Drv: Decode 80x64 12-bit -> preprocess -> 2x resize (160x128) -> pick best
     alt Usable frame (quality > 0)
@@ -135,7 +135,7 @@ sequenceDiagram
 
 > **Empty-Gallery `IDENTIFY` Shortcut (`fp_image_device_start_capture_action`)**
 >
-> For `FPI_DEVICE_ACTION_IDENTIFY`, if the gallery is `NULL` or empty (`len == 0`) after template-type checks, `FpImageDevice` resets any pending verify retry state, immediately calls `fpi_device_identify_report(..., NULL, NULL, NULL)` and `fpi_device_identify_complete(..., NULL)`, and returns without invoking `dev_activate()`, `dev_change_state()`, or SIGFM retries. An earlier owner-run clean live test (before the current settle/BG/raw-rank and SIGFM threshold/ratio retunes) observed this shortcut and completed three cancellation-drain branches without `stale device operation` or failed `REARM`/`DEINIT`. A later post-retune smoke completed `20/20` enrollment and five successful verification sessions on one device, but did not repeat the empty-gallery/cancellation matrix. A separate displaced/angled-finger sequence still produced low-score no-matches, so matching coverage and retry UX remain open; no population accuracy or latency guarantee is inferred.
+> For `FPI_DEVICE_ACTION_IDENTIFY`, if the gallery is `NULL` or empty (`len == 0`) after template-type checks, `FpImageDevice` resets any pending verify retry state, immediately calls `fpi_device_identify_report(..., NULL, NULL, NULL)` and `fpi_device_identify_complete(..., NULL)`, and returns without invoking `dev_activate()`, `dev_change_state()`, or SIGFM retries. An earlier owner-run clean live test (before the current settle/BG/raw-rank and SIGFM threshold/ratio retunes) observed this shortcut and completed three cancellation-drain branches without `stale device operation` or failed `REARM`/`DEINIT`. An owner-run `0.2.1` live validation on one `27c6:589a` device (`GFUSB_GM168SEC_APP_10036`, after template reset and clean isolated RPM reinstall) completed `2` `20/20` enrollments (`5` anti-dup rejections `27..51`, overlaps `<= 24` accepted), `21/21` genuine verification matches (`17` first-touch `7..26`, `4` after one retry; `4` `VerifyStop` cancellations with `0` frames), `3` weak-noise pre-stretch drops (`raw_rank = 42.6, 56.1, 139.8` vs `149` accepted `1211.6..45468.4`), `3` wrong-finger touches across `2` templates (`120` comparisons, max `4/7`, `0` false accepts), `INIT_BG_WAIT_LIFT` resting-finger recovery (`bg_mean = 1927.90 < 2500`, `3` quiet polls ~`450 ms`, `9/7` match), and zero SELinux write denials on `/etc/goodix-gm168`. Multi-device compatibility, alternative firmware variants, USB hotplug, `systemctl suspend`/resume (`CLOCK_BOOTTIME` suspend-gap invalidation remains offline-only in `tests/test_timeouts.c`), and population FAR/FRR (`FAR=0` not claimed) remain unvalidated.
 
 ## Threading and GLib Owner Context
 
@@ -165,9 +165,11 @@ The driver preserves strict thread confinement around `libfprint`'s single-threa
   - `GOODIX_GM168_EP_IN` (`0x83`): `16 KiB` (`GOODIX_GM168_EP_IN_SIZE`) bulk reads—large enough for a full `10564`-byte `B2` frame plus framing overhead. Short transfers are valid (`short_is_error = FALSE`) during polling and image stitching.
 - **Reassembly & Framing**:
   - `self->stitch_buf` accumulates raw `EP_IN` chunks across short USB reads; `CAP_PROCESS` and `INIT_BG_PROCESS` parse `A0`/`B0`/`B2` packets from the buffer head, feeding decrypted TLS payloads into `self->img_buf`.
-- **Shared Cancellation & Error Taxonomy**:
-  - A single `self->io_cancellable` (`GCancellable`) is created per `dev_activate()` and connected to `libfprint`'s `action_cancellable`. It is normally cancelled in `gm168_dev_deactivate_now()` to abort in-flight USB transfers in milliseconds. The sole exception is `rearm_active && !device_dead`: cancellation/deactivation preserves it until `REARM` reaches a terminal state, then deferred `DEINIT` cancels and releases it.
-  - `gm168_classify_usb_error()` (`driver/gm168_usb_errors.h`) maps USB failures into `CANCELLED`, `TIMEOUT`, `NO_DEVICE`, `IO`, and `OTHER`; `NO_DEVICE` marks `self->device_dead = TRUE` and propagates `FP_DEVICE_ERROR_REMOVED`.
+- **Shared Cancellation, Suspend/Resume, and Diagnostics**:
+  - A single `self->io_cancellable` (`GCancellable`) is created per `dev_activate()` and connected to `libfprint`'s `action_cancellable`. It is normally cancelled in `gm168_dev_deactivate_now()` to abort in-flight USB transfers in milliseconds. The sole exception is `gm168_should_drain_rearm(self->rearm_active, self->device_dead) && !self->suspend_invalidated`: cancellation/deactivation preserves it until `REARM` completes, while `dev_deactivate()` calls `gm168_should_abort_wait_lift_now()` to cancel `io_cancellable` immediately if `REARM` is already waiting inside `REARM_WAIT_LIFT` (`FDT` armed).
+  - `FpDeviceClass` wires `gm168_suspend()` and `gm168_resume()`, both setting `self->suspend_invalidated = TRUE`, invalidating `fast_path_valid`, and completing with `FP_DEVICE_ERROR_NOT_SUPPORTED`; `dev_activate()` also checks `CLOCK_BOOTTIME - CLOCK_MONOTONIC` (`gm168_read_sleep_offset_ms()` + `gm168_suspend_gap_detected()` with `GM168_SUSPEND_JUMP_MS = 1000`) to catch sleep cycles before reusing the cached fast path. (Verified offline via `tests/test_timeouts.c` only; live `systemctl suspend`/resume validation on `27c6:589a` hardware remains unperformed.)
+  - `poll_cb()` emits `fp_dbg` diagnostics for FDT touch events (length, settle delay, `ch0..ch2`), non-touch `0xA0` packets (`echo`/`status`), unexpected/incomplete packets, empty/trailing transfers, and USB errors (invalidating `fast_path_valid` on touch or error).
+  - `gm168_classify_usb_error()` (`driver/gm168_usb_errors.h`) maps USB failures into `CANCELLED`, `TIMEOUT`, `NO_DEVICE`, `IO`, and `OTHER`; `NO_DEVICE` marks `self->device_dead = TRUE`, invalidates `fast_path_valid`, and propagates `FP_DEVICE_ERROR_REMOVED`.
 
 ## Private State Directory & Persistence Boundary
 
@@ -175,14 +177,14 @@ Runtime files are resolved from `$GOODIX_GM168_DIR` if set, or `/etc/goodix-gm16
 
 | File | Mode / Owner | Access Pattern | Purpose |
 |---|---|---|---|
-| Directory (`$GOODIX_GM168_DIR` or `/etc/goodix-gm168`) | `0700`, UID-matched, non-symlink | Read / optional FDT write | Checked via `g_lstat()` in `gm168_ensure_private_dir()` |
+| Directory (`$GOODIX_GM168_DIR` or `/etc/goodix-gm168`) | `0700`, UID-matched, non-symlink | Read; FDT write only if `$GOODIX_GM168_DIR` set | Checked via `g_lstat()` in `gm168_ensure_private_dir()` |
 | `psk.bin` | `0600` (`root:root` for `fprintd`) | **Read-only** by driver | Optional 32-byte per-device PSK backup; never written or overwritten by the driver |
-| `fdt_thresholds.bin` | `0600` | Read + optional write | Optional 6-byte per-device capacitive FDT baseline captured from `0x34` baseline replies |
+| `fdt_thresholds.bin` | `0600` | Read; write only when `$GOODIX_GM168_DIR` is set | Optional 6-byte per-device capacitive FDT baseline captured from `0x34` baseline replies (stays in RAM under default `/etc/goodix-gm168`) |
 | `calib_windows.dat` | `0600` | **Read-only** (optional) | Optional `140464`-byte per-device Windows calibration block |
 | `cal_scale.bin` | `0600` | **Read-only** (optional) | Optional `10240`-byte per-device gain plane |
 
 ### Key Separation Guarantees
 
 - **Recovery module isolation**: `driver/gm168_psk_recovery.c` is pure in-memory C with **zero** USB calls and **zero** filesystem I/O. It operates strictly on caller-supplied buffers and cleanses temporary and error buffers with `OPENSSL_cleanse()`.
-- **No automatic PSK persistence**: when `psk.bin` is absent (`ENOENT`), recovered PSK material is stored only in `goodix_gm168_psk[32]` in RAM. It is cleared before loading on slow-path `dev_activate()`, immediately after `SSL_accept()` returns in `on_tls_done()`, on the `init_completed()` error path after TLS deinit, and at object finalization. The transient E4 area is additionally cleared on `dev_deactivate()`. `fprintd` requires no `ReadWritePaths` exception for PSK recovery under systemd sandboxing (`ProtectSystem`) or SELinux.
+- **No automatic PSK persistence or `/etc` writes by `fprintd`**: when `psk.bin` is absent (`ENOENT`), recovered PSK material is stored only in `goodix_gm168_psk[32]` in RAM. It is cleared before loading on slow-path `dev_activate()`, immediately after `SSL_accept()` returns in `on_tls_done()`, on the `init_completed()` error path after TLS deinit, and at object finalization. The transient E4 area is additionally cleared on `dev_deactivate()`. Likewise, `gm168_save_fdt_thresholds()` persists `fdt_thresholds.bin` only when `$GOODIX_GM168_DIR` is explicitly set and non-empty, skipping writes, temp files, and `access(W_OK)` syscalls under `/etc/goodix-gm168` (`0x34` runtime calibration stays in memory). `fprintd` therefore requires no `ReadWritePaths` exception or SELinux write permission on `/etc/goodix-gm168`.
 - **Fail-closed host key policy**: an unreadable, non-32-byte, or hash-mismatching `psk.bin` aborts activation rather than falling back to recovery or silently replacing the file.

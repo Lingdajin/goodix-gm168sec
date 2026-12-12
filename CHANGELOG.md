@@ -4,6 +4,148 @@ All notable changes to the `goodix-gm168` overlay are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1-experimental] - 2026-12-12
+
+### Added
+- Bilingual English/Russian entry and contributor documentation (`README.md`,
+  `README.ru.md`, `CONTRIBUTING.md`, `CONTRIBUTING.ru.md`, `docs/ru/README.md`)
+  with RU/EN language switches, full contributor credits, and OLED CLI
+  branding (`assets/brand/*`, `docs/BRANDING.md`, `docs/ru/BRANDING.md`).
+- Expanded C11 lifecycle policy module (`driver/gm168_lifecycle.h`) with pure
+  predicates for deferred `REARM` draining, `CLOCK_BOOTTIME - CLOCK_MONOTONIC`
+  suspend-gap detection (`GM168_SUSPEND_JUMP_MS = 1000`), fast-path eligibility,
+  `REARM_WAIT_LIFT` skip/abort, fast-path preservation, and `INIT_BG` budget
+  gates (`GM168_INIT_BG_RETRY_MIN_BUDGET_MS = 1200`), covered by
+  `test_lifecycle_policy()` in `tests/test_timeouts.c`.
+- Block-local pre-stretch raw ranking constants (`GM168_RAW_RANK_BLOCK_PX = 8`,
+  `GM168_RAW_RANK_MAX_BLOCKS = 256`) and conservative pre-stretch signal floor
+  (`gm168_raw_signal_ok()`, `GM168_RAW_RANK_MIN_DEFAULT = 400`, overridable via
+  `$GM168_RAW_RANK_MIN` `0..16777216`) in `driver/gm168_capture_policy.h` and
+  `driver/goodix_gm168.c`.
+- Ignored local upstream checkout directory `libfprint-src/` under `# Build output`
+  in `.gitignore`.
+
+### Changed
+- Updated `gm168_raw_rank()` (`driver/gm168_capture_policy.h`) from global
+  central-crop variance to two-pass population variance over centered
+  non-overlapping `8x8` blocks (`6x6 = 36` blocks on `80x64`), subtracting each
+  block's own mean and returning the mean of the **lower half** of sorted block
+  variances (`18/36` blocks on `80x64`). This suppresses contact-edge steps and
+  `<= 50%` partial touches while preserving `> 30%` 12-bit rail saturation
+  rejection and the `bg == NULL` fallback.
+- Wired `gm168_raw_signal_ok()` in `capture_completed()` when
+  `self->background != NULL`: frames below `GM168_RAW_RANK_MIN` force effective
+  quality `q = 0.0f` and `rank = gm168_effective_rank(q, r) = 0.0f` so weak
+  noise cannot be amplified by `gm168_local_stretch()` into fake quality and
+  instead drops or retries cleanly without `FpImage` leaks (bypassed when
+  `self->background == NULL`; `GM168_QUALITY_THRESH` remains on the
+  post-stretch std-dev metric).
+- Retuned `GM168_CAPTURE_SETTLE_MS` back `220 ms` → `150 ms`
+  (`$GM168_CAPTURE_SETTLE_MS` clamp `100..2000`) for fast taps, raised
+  `GM168_BG_RETRIES_DEFAULT` `3` → `7` (`$GM168_BG_RETRIES` `0..10`, bounded by
+  `gm168_init_bg_has_budget()` / `1200 ms` remaining `INIT` budget), and raised
+  `GM168_SIGFM_DUP_THRESHOLD` `15` → `25` (`$GM168_DUP_THRESH` `0..1000`).
+- Removed the obsolete `ReadWritePaths=-/etc/goodix-gm168` line from
+  `packaging/fedora/fprintd-goodix-gm168.conf` and bumped the Fedora 45 RPM
+  version `0.2.0` → `0.2.1` (`Release: 1%{?dist}`) in
+  `packaging/fedora/build-rpm.sh` and `packaging/fedora/libfprint-goodix-gm168.spec`.
+- Synchronized `AGENTS.md`, `README.md`, `README.ru.md`, `INSTALL.md`, and
+  `docs/*` with the finalized constants, RAM-only default FDT calibration,
+  offline test coverage, and single-device live validation results.
+
+### Fixed
+- Lifecycle, fast-path, and FDT touch-handling hardening in `driver/goodix_gm168.c`
+  and `driver/gm168_lifecycle.h`:
+  - **Suspend/resume & stale fast-path invalidation**: track `fast_path_valid`,
+    `suspend_invalidated`, and a `CLOCK_BOOTTIME - CLOCK_MONOTONIC` baseline
+    (`gm168_read_sleep_offset_ms()`, `gm168_suspend_gap_detected()` with
+    `GM168_SUSPEND_JUMP_MS = 1000`), wire `gm168_suspend`/`gm168_resume`
+    (`FP_DEVICE_ERROR_NOT_SUPPORTED`), gate reuse via `gm168_can_use_fast_path()`,
+    and invalidate on touch, capture start, `REARM`/`RECOVER` errors, removal,
+    or suspend.
+  - **`ack_cb()` `0x32/0x02` FDT touch handling**: tag SSMs with `Gm168SsmKind`
+    in `SsmData` and treat `0x32/0x02` during `FDT_SETUP` (`0x32`) ACKs as
+    acknowledging `0x32` with FDT consumed across `INIT_BG_REARM_32_ACK`
+    (`bg_wait_lift_consumed` / `init_touch_pending`), `REARM_32_ACK`
+    (`consumed_touch` / `fdt_disarmed_at_cap`, escalating disarmed exits to
+    `RECOVER`), and `RECOVER_32_ACK` (`RECOVER_WAIT_LIFT` /
+    `recover_wait_lift_cb()`).
+  - **`INIT_BG` / `INIT_BG_WAIT_LIFT` budget gating**: require
+    `GM168_INIT_BG_QUIET_POLLS` (`3`) quiet polls (or explicit non-touch FDT
+    lift) and gate retries/re-arms via `gm168_init_bg_has_budget()` and
+    `gm168_init_bg_can_rearm()` (`GM168_INIT_BG_RETRY_MIN_BUDGET_MS = 1200`) so
+    resting fingers fail cleanly with `remove finger from sensor` before the
+    `INIT` watchdog.
+  - **Deferred `DEINIT` fast-drain**: skip `REARM_WAIT_LIFT` via
+    `gm168_should_skip_wait_lift()` when `deinit_pending` is set, abort an
+    already-active `wait_lift_cb()` immediately via
+    `gm168_should_abort_wait_lift_now()`, and preserve fast-path reuse via
+    `gm168_rearm_preserves_fast_path()` only when FDT remains armed.
+  - **Action guard & poll diagnostics**: include `FPI_DEVICE_ACTION_VERIFY` in
+    `gm168_action_active()` and add `fp_dbg` diagnostics in `poll_cb()` for
+    FDT touch channels, non-touch `A0` packets, incomplete/trailing transfers,
+    and USB errors.
+- Gated `gm168_save_fdt_thresholds()` disk persistence on a non-empty
+  `$GOODIX_GM168_DIR`: under the default `/etc/goodix-gm168` path (`fprintd`),
+  it skips file writes, temp-file creation, and `access(W_OK)` syscalls to
+  prevent `SELinux AVC denied { write }` events on cold init while
+  `gm168_calibrate_fdt()` keeps calibrated thresholds in memory from `0x34`
+  dark baselines and `gm168_load_fdt_thresholds()` still reads any pre-existing
+  `fdt_thresholds.bin`.
+
+### Validation
+- **Offline synthetic suites**: `tests/test_timeouts.c` (`_Static_assert` pins
+  and runtime matrices for `test_lifecycle_policy()`, `test_dual_policy()`, and
+  `test_raw_rank()` covering pure step edges, shading gradients, partial-edge
+  vs full-sensor `gm168_dual_pick()`, ~144 weak noise vs light/dry ridges,
+  `gm168_raw_signal_ok()` boundaries/NaN/disable, 30% saturation, and crop
+  geometry edge cases), isolated `meson compile` / targeted + full `meson test`
+  (`goodix-gm168-psk-recovery`, `fpi-sigfm`, `sigfm-tests`,
+  `goodix-gm168-frame-layout`), and Valgrind leak/undefined-read checks all pass.
+- **Single-device live owner validation (`27c6:589a`, `GFUSB_GM168SEC_APP_10036`)**
+  after full template reset and clean isolated `0.2.1` RPM reinstall:
+  - `2` finger templates enrolled (`20/20` stages each; `5` anti-duplicate
+    rejections at scores `27..51` while accepting overlapped touches up to
+    `24 < 25`).
+  - `21/21` completed genuine verifications matched (`17` on first touch with
+    max SIGFM score `7..26`, `4` after one bounded retry; `4` separate UI
+    `VerifyStop` cancellations with `0` frames reported `verify-no-match`
+    cleanly).
+  - Pre-stretch noise floor (`GM168_RAW_RANK_MIN = 400`) filtered `3`
+    weak/noise captures (`raw_rank = 42.6, 56.1, 139.8`) out of `152` frames
+    before `gm168_local_stretch()`, while all `149` accepted touches scored
+    `1211.6..45468.4` (`median 24962.9`).
+  - Single-device wrong-finger sanity check: `3` consecutive wrong-finger
+    touches across both enrolled templates (`120` SIGFM gallery comparisons)
+    reached a maximum score of `4/7` (mostly `0..3`) and returned
+    `verify-no-match` (`0` false accepts).
+  - `INIT_BG_WAIT_LIFT` recovery triggered when a finger rested at verify open
+    (`bg_mean = 1927.90 < 2500`), cleared in `3` quiet polls (~`450 ms`),
+    captured background, and matched on first touch (`9/7`).
+  - Zero SELinux `AVC denied { write }` events on `/etc/goodix-gm168`
+    (`keeping runtime FDT thresholds in memory`).
+- **Still unvalidated / offline synthetic contract only**:
+  - Multi-device compatibility across independent `27c6:589a` readers,
+    alternative firmware variants beyond `GFUSB_GM168SEC_APP_10036`, USB
+    hotplug fault injection, `systemctl suspend`/resume cycles (including
+    `CLOCK_BOOTTIME` suspend-gap invalidation, still verified offline only in
+    `tests/test_timeouts.c`), and population-scale FAR/FRR (`FAR=0` is **not**
+    claimed from one owner device and a short session).
+
+### Known limitations
+- Validated on only one `27c6:589a` device (`GFUSB_GM168SEC_APP_10036`) over a
+  short single-owner session; `GM168_CAPTURE_SETTLE_MS = 150`,
+  `GM168_RAW_RANK_MIN_DEFAULT = 400`, `GM168_BG_RETRIES_DEFAULT = 7`,
+  `GM168_SIGFM_DUP_THRESHOLD = 25`, `GM168_BG_MIN_MEAN_DEFAULT = 2500`,
+  `GM168_SIGFM_THRESHOLD = 7`, and `kMinInlierRatio = 0.30` remain provisional
+  tunings pending multi-device and genuine/impostor A/B evaluation.
+- PSK recovery is validated only for the existing-key APP 10036 layout; it does
+  not provision a new key and does not provide automatic persistent storage.
+- Suspend/resume, USB hotplug, and alternative firmware variants remain
+  unvalidated for general use.
+
+## [0.2.0-experimental]
+
 ### Added
 - Immediate no-match completion in `fp_image_device_start_capture_action()`
   when `IDENTIFY` is called with a `NULL` or empty gallery, skipping sensor
@@ -49,165 +191,46 @@ All notable changes to the `goodix-gm168` overlay are documented in this file.
   exclusively to `rearm_completed()` / `recover_completed()`.
   The `wait_lift` default (`150 ms`) is unchanged — responsiveness gains come
   solely from overlapping processing with `REARM`.
-- Dual-capture selection now uses a pre-stretch raw ranking score (population
-  variance of the background-subtracted central crop, saturation gate `> 30%`)
-  computed by `gm168_raw_rank()`. Best-of-N keep remains post-quality ordered,
-  so a frame crossing `GM168_QUALITY_THRESH` cannot be hidden by a
-  below-threshold high-variance incumbent. `gm168_dual_pick()` uses post-quality
-  solely for usability and prefers the settled second usable frame unless the
-  first clearly wins by raw rank (`rank2 * 5 < rank1 * 4`); zero raw ranks can
-  tie without being confused with rejected zero-quality frames.
-  `gm168_effective_rank()` zeroes the rank of any frame the post-stretch gate
-  rejects, and success/error fallback share one ownership-safe selection path.
-  The raw rank is never compared against `GM168_QUALITY_THRESH`; zero-quality
-  drop and `REARM` lifecycle semantics are unchanged. During the second dual
-  frame the driver no longer spends an extra rearm retry once frame #1 is usable.
-- Capture settle (`GM168_CAPTURE_SETTLE_MS`) retuned `150 ms` → `220 ms`
-  (provisional, one owner device; `$GM168_CAPTURE_SETTLE_MS` clamp `100..2000`
-  unchanged) and dark-background acceptance floor (`GM168_BG_MIN_MEAN_DEFAULT`)
-  retuned `2200` → `2500` (provisional, one owner device;
-  `$GM168_BG_MIN_MEAN` override retained). A short post-reset live smoke now
-  covers the combined defaults, but no controlled old/new A/B comparison has
-  isolated either retune.
-- SIGFM match threshold (`GM168_SIGFM_THRESHOLD`) retuned `8` → `7`
-  (provisional) with a new `$GM168_SIGFM_THRESHOLD` override (`4..1000`) for
-  A/B testing and rollback; `GM168_SIGFM_DUP_THRESHOLD = 15` and
-  `GM168_SIGFM_VERIFY_RETRIES = 2` are unchanged. The SIGFM inlier-fraction
-  guard (`kMinInlierRatio`) was retuned `0.40` → `0.30`; reciprocal matching,
-  the 4-DoF similarity window (`scale 0.80..1.25`, inclusive bounds), and the
-  `0.80` Lowe ratio are unchanged. A 6-DoF matcher was deliberately not
-  enabled without genuine/impostor validation.
+- Dual-capture selection using a pre-stretch global-crop raw ranking score
+  computed by `gm168_raw_rank()`. Best-of-N keep remained post-quality ordered,
+  `gm168_dual_pick()` preferred the settled second usable frame unless the
+  first clearly won (`rank2 * 5 < rank1 * 4`), and `gm168_effective_rank()`
+  zeroed rejected frames.
+- Provisional tuning defaults in `0.2.0-experimental`: `GM168_CAPTURE_SETTLE_MS`
+  `150 ms` → `220 ms`, `GM168_BG_MIN_MEAN_DEFAULT` `2200` → `2500`,
+  `GM168_SIGFM_THRESHOLD` `8` → `7` (`$GM168_SIGFM_THRESHOLD` `4..1000`), and
+  `kMinInlierRatio` `0.40` → `0.30`; `GM168_SIGFM_DUP_THRESHOLD = 15` and
+  `GM168_SIGFM_VERIFY_RETRIES = 2`.
 - In `sigfm_match_score_with_flags()`, in-memory NaN/Inf validation of
-  keypoints and descriptors now runs before the `rows < 2` small-set early
-  return, so a single non-finite feature in a one-row set fails closed instead
-  of scoring a zero non-match. The `SGFM` v1 keypoint-count serialization
-  limit, inclusive RANSAC scale boundaries, and final-tile coverage semantics
-  gained explicit synthetic regression tests.
-- Cancellation-safe `REARM` draining: an early-match client cancellation now
-  preserves generation and `io_cancellable` while `rearm_active && !device_dead`,
-  sets `deinit_pending`, and enters `DEINIT` only from `rearm_completed()` after
-  success, error, or watchdog. Capture, `RECOVER`, and removal remain immediate.
-  The shared predicate lives in `driver/gm168_lifecycle.h` and has a standalone
-  four-case runtime contract in `tests/test_timeouts.c`.
-- Zero-quality false-touch handling: if both dual-capture frames (or an
-  error-fallback candidate) score `quality == 0`, the driver drops the image,
-  generates no libfprint retry or verify attempt, runs `REARM`, and resumes
-  polling; capture errors without a usable frame still surface through
-  `fpi_image_device_session_error()`.
-- Simplified `REARM` / `RECOVER` state: removed `FpImage *img` retention from
-  `RearmData` and `RecoverData`. `RECOVER` preserves `self->capture_submitted`
-  across escalation: submitted frames emit finger-off, unsubmitted frames with
-  no `capture_error` resume polling directly, and `capture_error` propagates to
-  `fpi_image_device_session_error()`.
-- Added `libfprint_static` and `libfprint_static_dep` in
-  `libfprint/meson.build`, and linked `fpi-sigfm` via `libfprint_static_dep`
-  (without `test_utils`) in `tests/meson.build` so mixed public/private API
-  tests avoid duplicate enum implementations under `G_MESSAGES_DEBUG=all`.
-- Replaced `src/` with the clean `driver/` source layout and removed per-device
-  static calibration tables (`gm168_cal.h`) and standalone `src/meson.build`.
-- Replaced `patches/libfprint-add-gm168.patch` with
-  `patches/libfprint-v1.94.100-integration.patch` targeting pinned upstream
-  `libfprint v1.94.100` (`80a4b5ec612892c5c056c48dddaa561452cf37ec`).
-- Switched matching from NBIS (`bz3`) to **SIGFM** (`FPI_PRINT_SIGFM`, OpenCV
-  SIFT + reciprocal matching + RANSAC affine verification), with 2x bilinear
-  output scaling to `160x128`, 20 enrollment stages, enrollment duplicate
-  rejection, and bounded verify auto-retry. The versioned `SGFM v1` template
-  format remains compatible and unchanged.
-- Updated protocol ACK handling to accept `GOODIX_GM168_STATUS_MORE` (`0x03`)
-  for `GFUSB_GM168SEC_APP_10036` firmware, and validated dynamic 5-frame dark
-  background capture/fallback without requiring calibration files.
-- Enforced OpenSSL 3 (`>= 3.0, < 4.0`) dependency selection when `goodix_gm168`
-  is enabled so Fedora 45 resolves `openssl3-devel` rather than OpenSSL 4.
-- Removed legacy research/Windows/Frida scripts, curl-pipe installer, global
-  `ldconfig` wiring, and duplicate `plugdev` udev rules.
-- Updated `tools/apply-overlay.sh`, `tests/test_timeouts.c`, `.gitignore`,
-  `NOTICE`, `SECURITY.md`, `CONTRIBUTING.md`, `INSTALL.md`, and `docs/`.
-  `README.md` is now a short English user guide with a Russian equivalent in
-  `README.ru.md`, both focused on the ready-made RPM and linked by an RU/EN
-  language switch. Protocol, matching, recovery, and development details remain
-  under `docs/`, and the complete contributor credits are retained in both
-  languages.
+  keypoints and descriptors runs before the `rows < 2` small-set early return.
+- Cancellation-safe `REARM` draining (`gm168_should_drain_rearm()` in
+  `driver/gm168_lifecycle.h`), zero-quality false-touch drop, simplified
+  `REARM`/`RECOVER` state without `FpImage` retention, `libfprint_static_dep`
+  wiring for `fpi-sigfm`, `driver/` layout replacing `src/` + `gm168_cal.h`,
+  `patches/libfprint-v1.94.100-integration.patch` targeting `libfprint v1.94.100`,
+  SIGFM (`FPI_PRINT_SIGFM`) replacing NBIS (`bz3`), `0x03` (`MORE`) ACK
+  handling, and OpenSSL 3 (`>= 3.0, < 4.0`) enforcement.
 
 ### Fixed
-- Background receive now processes every non-empty transfer, drains all ready
-  TLS records without extra main-loop sleeps, handles non-timeout USB errors
-  without re-listen loops, and propagates TLS failures. Consumed packets
-  are removed before capture completion, and stale immediate ACK echoes are
-  ignored consistently.
-- TLS handshake errors now fail `INIT` promptly with their original cause.
-  USB removal and cancellation bypass fallback/recovery cleanly, suppress new
-  transfers, and no longer get replaced by stale capture errors.
-- Dual-capture error fallback selects the highest-quality image, releases
-  the loser, and discards zero-quality fallbacks without triggering a retry.
-  `RECOVER` preserves `capture_submitted` across rearm failure—reporting
-  finger-off for an already-submitted frame or resuming polling when no frame
-  entered the core—instead of storing an image in `RecoverData` or leaving
-  the image-device core stranded in `CAPTURE`.
-- Early-match client cancellation no longer invalidates an active `REARM` with
-  `stale device operation` or leaves the next fast-path activation without FDT:
-  the driver drains that SSM and then performs exactly one deferred `DEINIT`.
-- Late SIGFM extraction callbacks no longer report enroll progress or identify
-  results after a fatal session error/deactivation, and enrollment cannot
-  re-enter `AWAIT_FINGER_ON` unless the device is active and `IDLE`. This closes
-  the early-submission `REARM`/`RECOVER` failure race without delaying removal.
-- FDT threshold loading/calibration is atomic and rejects zero baselines;
-  Wallis output is clamped to 16 bits, SSM generation access uses a real common
-  base subobject, and obsolete framing/CLAHE code was removed.
+- Background receive short-read/TLS draining, non-timeout USB error handling,
+  prompt TLS handshake error propagation, dual-capture error fallback without
+  image retention in `RecoverData`, early-match `REARM` draining before
+  `DEINIT`, late SIGFM extraction cancellation/error guards, atomic FDT
+  threshold loading/calibration, 16-bit Wallis clamping, and SSM common base
+  subobject access.
 
 ### Validation
-- All retuned constants (`220 ms` settle, BG mean `2500`, SIGFM threshold `7`,
-  inlier ratio `0.30`) and the raw-rank selection policy retain offline
-  synthetic coverage (`tests/test_timeouts.c` dual-policy and raw-rank matrix,
-  `sigfm-tests` boundary cases, targeted/full Meson suites). These checks do not
-  measure real-finger accuracy or prove a benefit over the old defaults.
-- An owner-run post-fix smoke on one `27c6:589a`, after a full template reset
-  and clean isolated reinstall, completed `right-thumb` enrollment at `20/20`
-  stages. It recorded 15 anti-duplicate rejections and one recovered `REARM`
-  timeout, then five verification sessions ending in `verify-match`: four on
-  the first touch and one after a bounded retry. No final `verify-no-match`,
-  watchdog, or TLS error occurred in that short series. The raw-rank dual
-  fallback path was exercised. This is single-device live smoke evidence, not
-  a controlled A/B, impostor study, population FAR/FRR, `FAR=0`, or throughput
-  claim.
-- An earlier owner-run clean live test of the overlapped-submission pipeline
-  (before the settle/BG/threshold retunes documented above) observed the
-  empty-gallery `identify` shortcut and a zero-quality dual-capture drop
-  followed by a later match, and completed three bounded `REARM` cancellation
-  drains without `stale device operation` or failed `REARM`/`DEINIT`. Those
-  lifecycle observations remain limited to the exercised paths on one device.
-- Offline synthetic coverage in `tests/test-fpi-sigfm.c` includes
-  `/sigfm/image_device/identify_empty_gallery`,
-  `/sigfm/image_device/identify_match_before_finger_off`, and
-  `/sigfm/image_device/enroll_fatal_during_scan`; the standalone lifecycle
-  predicate matrix and targeted/full Meson suites also pass.
-- Earlier offline targeted/full suites for the reciprocal/quality/frame-layout
-  revision passed (`8 OK`, `34` disabled-driver/data skips) alongside Valgrind
-  checks; translation consensus remains an opt-in synthetic A/B path and stays
-  off.
-- Live APP 10036 smoke testing (predating these lifecycle, matcher, and
-  capture-policy updates)
-  completed cold INIT/TLS/BG and `12` successful enroll stages across `15`
-  touches before a `G_IO_ERROR_CANCELLED` stop. No TLS, background,
-  REARM/RECOVER, or watchdog failure was observed; median dual-capture time was
-  `70 ms`. That older run did not exercise the current lifecycle/matcher
-  revision. USB hotplug fault injection remains a separate owner-executed
-  validation step.
+- Offline targeted/full Meson suites, Valgrind checks, and `tests/test_timeouts.c`
+  passed for `0.2.0-experimental`.
+- Earlier owner-run single-device live tests on `27c6:589a` (`GFUSB_GM168SEC_APP_10036`)
+  completed `20/20` `right-thumb` enrollment (with `15` anti-dup rejections and
+  one recovered `REARM` timeout) and `5/5` verification matches, as well as an
+  earlier clean run observing the empty-gallery shortcut, zero-quality drop,
+  and three bounded cancellation-drain cycles; a separate displaced/angled-finger
+  sequence produced low-score no-matches.
 
 ### Known limitations
-- Tested only on limited `27c6:589a` hardware (`GFUSB_GM168SEC_APP_10036`) with
-  a small FAR/FRR sample set. In one separate owner-run sequence, displaced or
-  angled `right-thumb` placements produced high-quality captures but SIGFM scores
-  of only about `0..5/8` and repeated `verify-no-match`. The root cause
-  (enrollment coverage, pose, or matcher behavior) is not isolated. Client and
-  internal retries expanded that sequence to nine scans; reducing retries is a
-  possible UX follow-up but does not improve matching. Same-gallery A/B work is
-  still required, and no new timing or FAR/FRR claims are made.
-- The `220 ms` settle, BG mean `2500`, SIGFM threshold `7`, and inlier ratio
-  `0.30` defaults remain provisional single-device retunes. The successful
-  post-reset smoke does not isolate their individual effects; the impostor-side
-  risk of the lower threshold and ratio still requires same-gallery
-  genuine/impostor A/B validation.
-- PSK recovery is validated only for the existing-key APP 10036 layout; it does
-  not provision a new key and does not provide automatic persistent storage.
-- Suspend/resume, USB hotplug, and alternative firmware variants remain
-  unvalidated for general use.
+- Tested only on limited `27c6:589a` hardware (`GFUSB_GM168SEC_APP_10036`);
+  displaced/angled matching, controlled A/B comparison, multi-device
+  portability, suspend/resume, USB hotplug, and alternative firmware variants
+  remained open.

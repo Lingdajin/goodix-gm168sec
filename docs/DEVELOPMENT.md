@@ -12,7 +12,10 @@
   allowlist cleanup (`27c6:589a`)
 - `tools/apply-overlay.sh` — copies `driver/*` and the synthetic recovery test,
   then applies the patch to a clean pinned `libfprint v1.94.100` checkout
-- `tests/test_timeouts.c` — standalone compile-time timeout checks plus the runtime `gm168_lifecycle.h` cancellation predicate matrix
+- `tests/test_timeouts.c` — standalone compile-time timeout, lifecycle, and
+  capture-policy `_Static_assert` checks (`GM168_CAPTURE_SETTLE_MS`,
+  `GM168_BG_MIN_MEAN_DEFAULT`, `GM168_RAW_RANK_MIN_DEFAULT`) plus runtime
+  synthetic tests for `driver/gm168_lifecycle.h` and `driver/gm168_capture_policy.h`
 - `tests/test-goodix-gm168-psk-recovery.c` — synthetic DPAPI/TLV/OpenSSL and E4
   reply tests; Meson links the pure recovery module without accessing USB
 - `packaging/` — `uaccess` udev rule, isolated Fedora 45 RPM spec, reproducible
@@ -126,7 +129,7 @@ All diagnostic hooks are off by default:
 - `GM168_DUMP_FRAMES=<dir>` — dump intermediate `.pgm` and `-meta.txt` stage
   diagnostics (treat output as sensitive biometric data; never publish)
 - `GM168_DUP_THRESH` — override enrollment anti-duplicate SIGFM score threshold
-  (`0..1000`, default `15`)
+  (`0..1000`, default `25`, provisional retune from `15`)
 - `GM168_SIGFM_THRESHOLD` — override the SIGFM match threshold (`4..1000`,
   default `7`, provisional; exists for A/B testing and rollback)
 - `GM168_VERIFY_RETRIES` — override verify/identify auto-retry count (`0..5`,
@@ -137,10 +140,14 @@ All diagnostic hooks are off by default:
   default `0.55`; `0` disables)
 - `GM168_BG_MIN_MEAN`, `GM168_BG_RETRIES` — dark background validation mean floor
   (default `2500`, provisional retune from `2200` on one owner device) and
-  retry cap
+  retry cap (`0..10`, default `7`, raised from `3` and bounded by `1200 ms`
+  remaining `INIT` budget)
+- `GM168_RAW_RANK_MIN` — pre-stretch `8x8` block-local raw-rank noise floor in
+  12-bit variance units when dynamic background is active (`0..16777216`,
+  default `400`, provisional single-device estimate; `0` disables)
 - `GM168_CAPTURE_SETTLE_MS`, `GM168_WAIT_LIFT_POLL_MS` — capture settle and
-  lift-poll interval overrides (settle default `220 ms`, provisionally retuned
-  from `150 ms`, clamp `100..2000`; lift-poll default `150 ms`, unchanged)
+  lift-poll interval overrides (settle default `150 ms`, provisionally retuned
+  back from `220 ms` for fast taps, clamp `100..2000`; lift-poll default `150 ms`, unchanged)
 
 ## Remaining blockers before general release / upstreaming
 
@@ -148,13 +155,21 @@ All diagnostic hooks are off by default:
   firmware versions besides `GFUSB_GM168SEC_APP_10036`.
 - Independent hardware validation of read-only PSK recovery; automatic key
   persistence and new-key provisioning remain deliberately separate concerns.
-- Follow-up analysis of displaced/angled-finger SIGFM no-matches and the observed
-  client/internal retry multiplier. Overlapped capture/`REARM` submission,
-  zero-quality false-touch drop, and empty-gallery `identify` have owner-run live
-  evidence from one clean session, but not broad independent validation.
-- Population-scale FAR/FRR evaluation of SIGFM thresholds and enrollment stages.
-- Same-frame genuine/impostor A/B validation of reciprocal matching and the new
+- Follow-up validation across independent devices and controlled A/B samples:
+  overlapped capture/`REARM` submission, zero-quality false-touch drop,
+  empty-gallery `identify`, `150 ms` settle, block-local `gm168_raw_rank()`,
+  `GM168_RAW_RANK_MIN = 400`, `BG_RETRIES = 7`, `DUP_THRESHOLD = 25`,
+  `INIT_BG_WAIT_LIFT` resting-finger recovery, and RAM-only FDT calibration
+  under `/etc/goodix-gm168` (`0` SELinux AVC write denials) now have
+  owner-run `0.2.1` live evidence from one `27c6:589a` device (`2` templates
+  `20/20`, `21/21` genuine matches, `3` wrong-finger checks `0` false accepts),
+  not broad independent validation or controlled A/B proof.
+- Population-scale FAR/FRR evaluation of SIGFM thresholds and enrollment stages
+  (`FAR=0` is not claimed from one owner device).
+- Same-frame genuine/impostor A/B validation of reciprocal matching and the
   quality gate on revised GM168 captures; translation consensus remains disabled
   until that comparison demonstrates a benefit without impostor regressions.
-- Suspend/resume, USB hotplug, and cancellation stress testing on physical units.
+- `systemctl suspend`/resume cycles (and `CLOCK_BOOTTIME` suspend-gap
+  invalidation, still verified offline only in `tests/test_timeouts.c`), USB
+  hotplug fault injection, and cancellation stress testing on physical units.
 - Upstream `libfprint` umockdev driver test fixtures and `autosuspend.hwdb` sync.

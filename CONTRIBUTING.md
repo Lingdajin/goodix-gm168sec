@@ -1,5 +1,7 @@
 # Contributing
 
+**[English](CONTRIBUTING.md) | [Русский](CONTRIBUTING.ru.md)**
+
 The highest-value contribution is validation on an independent `27c6:589a`
 device without publishing private sensor state.
 
@@ -17,7 +19,7 @@ You may report:
 Do **not** attach PSKs, sealed objects, calibration files, FDT state, fingerprint
 images/templates, raw frames, packet captures, protocol logs, Windows binaries,
 or VM images. If a maintainer asks for any of those in a public issue, decline
-and refer to `SECURITY.md`.
+and refer to [`SECURITY.md`](SECURITY.md).
 
 ## Code changes
 

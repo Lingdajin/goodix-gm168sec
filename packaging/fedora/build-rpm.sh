@@ -9,7 +9,7 @@
 # phases run inside an isolated mktemp topdir which is removed on exit.
 set -euo pipefail
 
-readonly VERSION="0.2.0"
+readonly VERSION="0.2.1"
 readonly LIBFPRINT_VERSION="1.94.100"
 readonly LIBFPRINT_TAG="v${LIBFPRINT_VERSION}"
 readonly LIBFPRINT_HEAD="80a4b5ec612892c5c056c48dddaa561452cf37ec"
@@ -20,7 +20,8 @@ readonly UPSTREAM_URL="https://gitlab.freedesktop.org/libfprint/libfprint.git"
 readonly -a OVERLAY_PATHS=(
     driver tests patches packaging docs
     .github/workflows/release-rpm.yml
-    README.md README.ru.md INSTALL.md NOTICE SECURITY.md CONTRIBUTING.md AGENTS.md LICENSE
+    README.md README.ru.md INSTALL.md NOTICE SECURITY.md
+    CONTRIBUTING.md CONTRIBUTING.ru.md AGENTS.md LICENSE
     CHANGELOG.md
 )
 

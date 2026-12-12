@@ -8,7 +8,7 @@
 %global __provides_exclude_from ^%{gm168_prefix}/
 
 Name:           libfprint-goodix-gm168
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Experimental isolated libfprint build with Goodix GM168SEC SIGFM driver
 License:        LGPL-2.1-or-later
@@ -143,6 +143,8 @@ install -D -m 0644 goodix-gm168-%{version}/README.ru.md     %{buildroot}%{_docdi
 install -D -m 0644 goodix-gm168-%{version}/INSTALL.md       %{buildroot}%{_docdir}/%{name}/INSTALL.md
 install -D -m 0644 goodix-gm168-%{version}/NOTICE           %{buildroot}%{_docdir}/%{name}/NOTICE
 install -D -m 0644 goodix-gm168-%{version}/SECURITY.md      %{buildroot}%{_docdir}/%{name}/SECURITY.md
+install -D -m 0644 goodix-gm168-%{version}/CONTRIBUTING.md  %{buildroot}%{_docdir}/%{name}/CONTRIBUTING.md
+install -D -m 0644 goodix-gm168-%{version}/CONTRIBUTING.ru.md %{buildroot}%{_docdir}/%{name}/CONTRIBUTING.ru.md
 install -D -m 0644 goodix-gm168-%{version}/CHANGELOG.md     %{buildroot}%{_docdir}/%{name}/CHANGELOG.md
 install -d %{buildroot}%{_docdir}/%{name}/docs
 install -m 0644 goodix-gm168-%{version}/docs/*.md %{buildroot}%{_docdir}/%{name}/docs/
@@ -196,6 +198,18 @@ fi
 %{gm168_prefix}/lib64/libfprint-2.so.2*
 
 %changelog
+* Sat Dec 12 2026 mrcook1e <noreply@github.com> - 0.2.1-1
+- Harden lifecycle, fast-path reuse, suspend-gap detection, and INIT_BG
+  recovery retries (GM168_BG_RETRIES_DEFAULT=7 bounded by deadline budget).
+- Switch gm168_raw_rank() to 8x8 block-local lower-half variance, add
+  pre-stretch noise floor (GM168_RAW_RANK_MIN_DEFAULT=400 /
+  gm168_raw_signal_ok()), retune GM168_CAPTURE_SETTLE_MS=150, and raise
+  GM168_SIGFM_DUP_THRESHOLD=25.
+- Keep runtime FDT calibration thresholds in RAM when $GOODIX_GM168_DIR is
+  unset (avoiding SELinux AVC write denials on /etc/goodix-gm168) and
+  drop obsolete ReadWritePaths=-/etc/goodix-gm168 from the fprintd drop-in.
+- Synchronize RU/EN documentation and standalone/Meson offline tests.
+
 * Wed Nov 25 2026 mrcook1e <noreply@github.com> - 0.2.0-1
 - Isolate the build under /opt/libfprint-gm168 so the system libfprint
   package coexists (drop Conflicts/Provides, private SONAME provides

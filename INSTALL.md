@@ -122,10 +122,13 @@ sudo install -m 0600 -o root -g root /path/to/your/psk.bin /etc/goodix-gm168/psk
 
 The driver verifies the file against the sensor hash before TLS. An unreadable,
 malformed, or mismatching existing file fails closed; move a known-stale backup
-aside deliberately rather than letting the driver overwrite it. PSK recovery
-itself needs no `ReadWritePaths` exception. The separate optional
-`fdt_thresholds.bin` state write may still need one under a restrictive systemd
-sandbox.
+aside deliberately rather than letting the driver overwrite it. Under the
+default `/etc/goodix-gm168` path (`GOODIX_GM168_DIR` unset), `fprintd` writes
+neither `psk.bin` nor `fdt_thresholds.bin` (runtime `0x34` FDT calibration
+remains in memory, while any pre-existing `/etc/goodix-gm168/fdt_thresholds.bin`
+is still read), so no systemd `ReadWritePaths` exception or SELinux write rule
+is needed. Persistence of `fdt_thresholds.bin` (`0600`) applies only when
+`$GOODIX_GM168_DIR` is explicitly set.
 
 ### For isolated non-root testing
 
@@ -184,7 +187,7 @@ For normal Fedora 45 `x86_64` use, download the binary RPM from the project
 [Releases page](https://github.com/mrcook1e-ai/goodix-gm168sec/releases) and run:
 
 ```bash
-sudo dnf install ./libfprint-goodix-gm168-0.2.0-*.fc45.x86_64.rpm
+sudo dnf install ./libfprint-goodix-gm168-0.2.1-*.fc45.x86_64.rpm
 ```
 
 The package installs the private library under `/opt/libfprint-gm168`, the udev

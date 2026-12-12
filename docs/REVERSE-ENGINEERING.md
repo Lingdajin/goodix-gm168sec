@@ -48,7 +48,7 @@ Three complementary clean-room verification techniques were combined without dis
 | `A0`/`B0`/`B2` USB packet framing, checksums, and `0x00`/`0x01`/`0x03` ACKs | **Proven** | Static analysis, USB traces, and live hardware operation on `GFUSB_GM168SEC_APP_10036` |
 | TLS 1.2 `PSK-AES128-CBC-SHA256` handshake + legacy OpenSSL 3 flags (`SECLEVEL=0`, no EMS, no EtM, no ticket/reneg) | **Proven** | Live hardware TLS handshakes and Fedora 45 `OPENSSL_CONF` resolution |
 | `10564`-byte frame layout (`80x132` + 4B trailer), 12-bit unpack, `80x64` → `64x80` transpose | **Proven** | Behavioral capture parity (`5120/5120` pixels) and live `SIGFM` capture |
-| Dynamic 5-frame dark BG subtraction, `2x` upscale (`160x128`), `SIGFM` extraction/matching | **Proven on 1 device** | Live `20/20` enroll + `5/5` verify + offline frame parity |
+| Dynamic 5-frame dark BG subtraction, `2x` upscale (`160x128`), `SIGFM` extraction/matching | **Proven on 1 device** | Live `0.2.1` `20/20` enroll (`2` templates) + `21/21` verify + `3`-touch wrong-finger check + offline frame parity |
 | `0xE4` `0xbb020001` hash & `0xbb010002` DPAPI v1 + `0xbb010003` white-box layout | **Proven** | Static analysis + live read-only probe on `GFUSB_GM168SEC_APP_10036` |
 | White-box root derivation, `123GOODIX` IV KDF, AES-128-CBC + PKCS#7 + HMAC-SHA256 | **Proven (bit-exact)** | Synthetic differential parity (`Unicorn` host + enclave == Python == C OpenSSL 3) |
 | Windows startup flow (validate `0xbb010002` + `0xbb020001`; erase APP via `0xA4` if invalid; re-provision PSK in IAP via `0xE0`; re-flash APP) | **Proven** | Static control-flow analysis of the Windows driver |

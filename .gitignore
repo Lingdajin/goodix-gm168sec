@@ -4,6 +4,7 @@ _build/
 pkg/
 prefix/
 dist/
+libfprint-src/
 *.o
 *.so
 *.so.*

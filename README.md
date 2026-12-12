@@ -17,12 +17,12 @@
 
 No build is required:
 
-1. Download **`libfprint-goodix-gm168-0.2.0-...fc45.x86_64.rpm`** from the
+1. Download **`libfprint-goodix-gm168-0.2.1-...fc45.x86_64.rpm`** from the
    [Releases page](https://github.com/mrcook1e-ai/goodix-gm168sec/releases).
 2. Install it:
 
    ```bash
-   sudo dnf install ./libfprint-goodix-gm168-0.2.0-*.fc45.x86_64.rpm
+   sudo dnf install ./libfprint-goodix-gm168-0.2.1-*.fc45.x86_64.rpm
    ```
 
 3. Reconnect the reader if it is external. Then enroll a finger through your
@@ -78,14 +78,30 @@ delete files in `/etc/goodix-gm168` or stored fingerprint templates.
 
 ## Current status
 
-On one device, after a full template reset, the current build completed a live
-smoke test: `right-thumb` enrollment finished all `20/20` stages, and all five
-verification sessions matched — four on the first touch and one after a retry.
-No TLS or watchdog errors occurred in this short series.
+On one `27c6:589a` device (`GFUSB_GM168SEC_APP_10036`), after a full template
+reset and clean isolated `0.2.1` RPM reinstall, owner-run live testing observed:
 
-This is a result from **one device and a small number of touches**, not a FAR/FRR
-measurement or a guarantee for other readers. Other firmware versions,
-suspend/resume, and broad compatibility remain unvalidated.
+- `2` enrolled finger templates (`20/20` stages each; `5` anti-duplicate
+  rejections at scores `27..51` while accepting overlapping placements up to
+  `24 < 25`);
+- `21/21` completed genuine verifications matched (`17` on first touch,
+  `4` after one retry; `4` separate client cancellations with `0` frames
+  reported `verify-no-match` cleanly);
+- pre-stretch noise filtering (`GM168_RAW_RANK_MIN = 400`) dropped `3` weak
+  noise frames before contrast stretch while `149` accepted touches passed;
+- `3` consecutive wrong-finger touches across both templates (`120` gallery
+  comparisons) peaked at `4/7` and returned `verify-no-match` (`0` false
+  accepts);
+- resting-finger `INIT_BG_WAIT_LIFT` recovery cleared in `3` quiet polls
+  (~`450 ms`) and matched on the first touch (`9/7`), with zero SELinux write
+  denials on `/etc/goodix-gm168`.
+
+This is still **single-device evidence from a short session**, not a
+population FAR/FRR measurement (`FAR=0` is not claimed) or a guarantee for
+other readers. Multi-device compatibility, alternative firmware variants,
+USB hotplug fault injection, and `systemctl suspend`/resume cycles (including
+`CLOCK_BOOTTIME` suspend-gap invalidation, verified offline via synthetic tests
+only) remain unvalidated.
 
 ## Source builds and technical details
 
