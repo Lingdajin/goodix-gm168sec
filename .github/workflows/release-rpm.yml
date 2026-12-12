@@ -1,4 +1,4 @@
-name: Release RPM
+name: Release Packages
 
 on:
   push:
@@ -52,6 +52,7 @@ jobs:
             systemd-udev \
             redhat-rpm-config \
             rpm-build \
+            cpio \
             bzip2
 
       - name: Verify toolchain and OpenSSL 3 policy
@@ -136,6 +137,14 @@ jobs:
             fi
           done
 
+          dropin="$(rpm2cpio "$bin_rpm" | cpio -i --to-stdout ./usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-rpm.conf 2>/dev/null)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib64' <<< "$dropin"
+          grep -Fxq 'Environment=OPENSSL_CONF=/etc/pki/tls/openssl3.cnf' <<< "$dropin"
+          if grep -qiE 'ReadWritePaths|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+            echo "FAIL: unexpected directive in RPM drop-in" >&2
+            exit 1
+          fi
+
           echo "RPM metadata checks OK: $(basename "$bin_rpm")"
 
       - name: Upload RPM artifacts
@@ -147,9 +156,299 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
 
+  build-deb:
+    name: Build DEB (${{ matrix.tag }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            tag: ubuntu24.04
+          - image: debian:12
+            tag: debian12
+          - image: debian:13
+            tag: debian13
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            tar \
+            bzip2 \
+            meson \
+            ninja-build \
+            pkg-config \
+            gcc \
+            g++ \
+            patch \
+            diffutils \
+            dpkg-dev \
+            fakeroot \
+            libglib2.0-dev \
+            libgusb-dev \
+            libpixman-1-dev \
+            libssl-dev \
+            libopencv-dev \
+            doctest-dev \
+            libcairo2-dev \
+            binutils
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Mark git directory safe
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Verify toolchain and OpenSSL 3 policy
+        run: |
+          pkg-config --modversion openssl
+          pkg-config --modversion opencv4
+          gcc --version
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="$(awk -F'"' '/^readonly VERSION=/ { print $2; exit }' packaging/debian/build-deb.sh)"
+            case "$GITHUB_REF_NAME" in
+              "v${version}"|"v${version}"-*) ;;
+              *)
+                echo "FAIL: tag $GITHUB_REF_NAME does not match deb version $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Build .deb package
+        env:
+          DISTRO_TAG: ${{ matrix.tag }}
+        run: |
+          ./packaging/debian/build-deb.sh ./dist
+
+      - name: Verify .deb metadata
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          shopt -s nullglob
+          debs=(dist/*.deb)
+          if ((${#debs[@]} != 1)); then
+            echo "FAIL: expected exactly one .deb package" >&2
+            exit 1
+          fi
+          deb="${debs[0]}"
+
+          version="$(awk -F'"' '/^readonly VERSION=/ { print $2; exit }' packaging/debian/build-deb.sh)"
+          deb_ver="$(dpkg-deb -f "$deb" Version)"
+          deb_depends="$(dpkg-deb -f "$deb" Depends)"
+          deb_conflicts="$(dpkg-deb -f "$deb" Conflicts)"
+          deb_replaces="$(dpkg-deb -f "$deb" Replaces)"
+          deb_provides="$(dpkg-deb -f "$deb" Provides)"
+          deb_files="$(dpkg-deb -c "$deb")"
+
+          if [[ "$deb_ver" != "${version}-1~${{ matrix.tag }}" ]]; then
+            echo "FAIL: unexpected deb Version '$deb_ver'" >&2
+            exit 1
+          fi
+          if grep -qi 'libfprint' <<< "$deb_conflicts$deb_replaces$deb_provides"; then
+            echo "FAIL: deb must not Conflict/Replace/Provide libfprint" >&2
+            exit 1
+          fi
+          for req in 'fprintd' 'libssl3' 'libopencv'; do
+            if ! grep -q "$req" <<< "$deb_depends"; then
+              echo "FAIL: missing '$req' in deb Depends ($deb_depends)" >&2
+              exit 1
+            fi
+          done
+
+          if grep -qE '[[:space:]]\./usr/lib.*/libfprint' <<< "$deb_files"; then
+            echo "FAIL: deb installs into /usr/lib*" >&2
+            exit 1
+          fi
+          if ! grep -qE '[[:space:]]\./opt/libfprint-gm168/lib/libfprint-2\.so\.2' <<< "$deb_files"; then
+            echo "FAIL: private libfprint-2.so.2 missing" >&2
+            exit 1
+          fi
+          if grep -qE '[[:space:]]\./opt/libfprint-gm168/lib/libfprint-2\.so([[:space:]]|$)' <<< "$deb_files"; then
+            echo "FAIL: unversioned libfprint-2.so symlink must not be shipped" >&2
+            exit 1
+          fi
+
+          for required_entry in \
+            './usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf' \
+            './usr/lib/udev/rules.d/70-goodix-gm168.rules' \
+            './etc/goodix-gm168/'
+          do
+            if ! grep -qF "$required_entry" <<< "$deb_files"; then
+              echo "FAIL: required entry missing: $required_entry" >&2
+              exit 1
+            fi
+          done
+
+          dropin="$(dpkg-deb --fsys-tarfile "$deb" | tar -xOf - ./usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin"
+          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+            echo "FAIL: unexpected directive in deb drop-in" >&2
+            exit 1
+          fi
+
+          echo "DEB metadata checks OK: $(basename "$deb")"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: gm168-deb-${{ matrix.tag }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  build-arch:
+    name: Build Arch Package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel \
+            git \
+            meson \
+            ninja \
+            pkgconf \
+            diffutils \
+            patch \
+            bzip2 \
+            glib2 \
+            glib2-devel \
+            libgusb \
+            pixman \
+            openssl \
+            opencv \
+            doctest \
+            cairo \
+            fprintd \
+            tar
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Mark git directory safe
+        run: |
+          git config --system --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Verify toolchain and OpenSSL 3 policy
+        run: |
+          pkg-config --modversion openssl
+          pkg-config --modversion opencv4
+          gcc --version
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version="$(awk -F= '/^pkgver=/ { print $2; exit }' packaging/arch/PKGBUILD)"
+            case "$GITHUB_REF_NAME" in
+              "v${version}"|"v${version}"-*) ;;
+              *)
+                echo "FAIL: tag $GITHUB_REF_NAME does not match Arch pkgver $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Build Arch package as non-root builder
+        run: |
+          id builder >/dev/null 2>&1 || useradd -m builder
+          mkdir -p ./dist
+          chown -R builder:builder ./dist
+          su -s /bin/bash builder -c './packaging/arch/build-arch.sh ./dist'
+
+      - name: Verify Arch package metadata
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          shopt -s nullglob
+          pkgs=(dist/*.pkg.tar.zst)
+          if ((${#pkgs[@]} != 1)); then
+            echo "FAIL: expected exactly one .pkg.tar.zst package" >&2
+            exit 1
+          fi
+          pkg="${pkgs[0]}"
+          [ -f dist/PKGBUILD ] || { echo "FAIL: missing dist/PKGBUILD" >&2; exit 1; }
+          [ -f dist/goodix-gm168.install ] || { echo "FAIL: missing dist/goodix-gm168.install" >&2; exit 1; }
+
+          version="$(awk -F= '/^pkgver=/ { print $2; exit }' packaging/arch/PKGBUILD)"
+          pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
+          pkgfiles="$(bsdtar -tf "$pkg")"
+
+          grep -Fxq 'pkgname = libfprint-goodix-gm168' <<< "$pkginfo"
+          grep -Fxq "pkgver = ${version}-1" <<< "$pkginfo"
+          for dep in 'depend = fprintd' 'depend = openssl' 'depend = opencv'; do
+            if ! grep -Fxq "$dep" <<< "$pkginfo"; then
+              echo "FAIL: missing '$dep' in .PKGINFO" >&2
+              exit 1
+            fi
+          done
+          if grep -qiE '^(conflict|provides|replaces)[[:space:]]*=.*libfprint' <<< "$pkginfo"; then
+            echo "FAIL: Arch package must not conflict/provide/replace libfprint" >&2
+            exit 1
+          fi
+
+          if grep -qE '^usr/lib.*/libfprint' <<< "$pkgfiles"; then
+            echo "FAIL: Arch package installs into usr/lib*" >&2
+            exit 1
+          fi
+          if ! grep -qE '^opt/libfprint-gm168/lib/libfprint-2\.so\.2' <<< "$pkgfiles"; then
+            echo "FAIL: private libfprint-2.so.2 missing" >&2
+            exit 1
+          fi
+          if grep -qx 'opt/libfprint-gm168/lib/libfprint-2.so' <<< "$pkgfiles"; then
+            echo "FAIL: unversioned libfprint-2.so symlink must not be shipped" >&2
+            exit 1
+          fi
+
+          for required_entry in \
+            'usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf' \
+            'usr/lib/udev/rules.d/70-goodix-gm168.rules' \
+            'etc/goodix-gm168/'
+          do
+            if ! grep -Fxq "$required_entry" <<< "$pkgfiles"; then
+              echo "FAIL: required entry missing: $required_entry" >&2
+              exit 1
+            fi
+          done
+
+          dropin="$(bsdtar -xOf "$pkg" usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf)"
+          grep -Fxq 'Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib' <<< "$dropin"
+          if grep -qiE 'ReadWritePaths|OPENSSL_CONF|GM168_LOG_DIR|GM168_DUMP_FRAMES' <<< "$dropin"; then
+            echo "FAIL: unexpected directive in Arch drop-in" >&2
+            exit 1
+          fi
+
+          echo "Arch metadata checks OK: $(basename "$pkg")"
+
+      - name: Upload Arch artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: gm168-arch
+          path: |
+            dist/*.pkg.tar.zst
+            dist/PKGBUILD
+            dist/goodix-gm168.install
+          if-no-files-found: error
+
   release:
     name: Publish prerelease
-    needs: build
+    needs: [build, build-deb, build-arch]
     # Only tag pushes publish a release; workflow_dispatch is build-only.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -159,17 +458,38 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download RPM artifacts
+      - name: Download package artifacts
         uses: actions/download-artifact@v8
         with:
-          name: gm168-rpm
           path: dist
+          merge-multiple: true
 
-      - name: Create or update prerelease
+      - name: Generate unified checksums and publish prerelease
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          assets=(dist/*.rpm dist/SHA256SUMS)
+          rm -f dist/SHA256SUMS
+          (
+            cd dist
+            shopt -s nullglob
+            files=(*.rpm *.deb *.pkg.tar.zst PKGBUILD goodix-gm168.install)
+            if ((${#files[@]} == 0)); then
+              echo "FAIL: no release assets found in dist/" >&2
+              exit 1
+            fi
+            sha256sum "${files[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          shopt -s nullglob
+          assets=(
+            dist/*.rpm
+            dist/*.deb
+            dist/*.pkg.tar.zst
+            dist/PKGBUILD
+            dist/goodix-gm168.install
+            dist/SHA256SUMS
+          )
 
           if gh release view "$tag" >/dev/null 2>&1; then
             # Release already exists: keep it a prerelease and refresh assets.

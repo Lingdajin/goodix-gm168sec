@@ -8,7 +8,7 @@
 %global __provides_exclude_from ^%{gm168_prefix}/
 
 Name:           libfprint-goodix-gm168
-Version:        0.2.1
+Version:        0.2.2
 Release:        1%{?dist}
 Summary:        Experimental isolated libfprint build with Goodix GM168SEC SIGFM driver
 License:        LGPL-2.1-or-later
@@ -198,6 +198,10 @@ fi
 %{gm168_prefix}/lib64/libfprint-2.so.2*
 
 %changelog
+* Sat Dec 12 2026 mrcook1e <noreply@github.com> - 0.2.2-1
+- Bump overlay release version to 0.2.2 alongside new isolated Debian,
+  Ubuntu, and Arch Linux packaging and multi-distro CI release matrix.
+
 * Sat Dec 12 2026 mrcook1e <noreply@github.com> - 0.2.1-1
 - Harden lifecycle, fast-path reuse, suspend-gap detection, and INIT_BG
   recovery retries (GM168_BG_RETRIES_DEFAULT=7 bounded by deadline budget).

@@ -9,7 +9,7 @@
 # phases run inside an isolated mktemp topdir which is removed on exit.
 set -euo pipefail
 
-readonly VERSION="0.2.1"
+readonly VERSION="0.2.2"
 readonly LIBFPRINT_VERSION="1.94.100"
 readonly LIBFPRINT_TAG="v${LIBFPRINT_VERSION}"
 readonly LIBFPRINT_HEAD="80a4b5ec612892c5c056c48dddaa561452cf37ec"

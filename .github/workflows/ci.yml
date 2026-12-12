@@ -49,6 +49,8 @@ jobs:
       - name: Verify repository hygiene
         run: |
           git diff --check
+          bash -n packaging/*/*.sh packaging/debian/postinst packaging/debian/postrm packaging/arch/goodix-gm168.install packaging/arch/PKGBUILD
+          sh -n packaging/debian/postinst packaging/debian/postrm
 
       - name: Run standalone timeout contract check
         run: |

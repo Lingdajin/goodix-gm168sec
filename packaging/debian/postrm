@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+set -e
+
+case "${1:-}" in
+    remove|purge)
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || :
+            udevadm trigger --subsystem-match=usb \
+                --attr-match=idVendor=27c6 --attr-match=idProduct=589a \
+                >/dev/null 2>&1 || :
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || :
+            systemctl try-restart fprintd.service >/dev/null 2>&1 || :
+        fi
+
+        if [ "${1:-}" = "purge" ]; then
+            rmdir /etc/goodix-gm168 2>/dev/null || true
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+esac
+
+exit 0

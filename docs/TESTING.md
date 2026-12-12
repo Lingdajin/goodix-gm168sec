@@ -137,17 +137,46 @@ meson test -C ./build-asan \
 - On any failure path in `gm168_psk_recover_from_area()`, `psk_out` is explicitly cleansed and `*record_offset_out` is reset to `0`.
 - `GError` messages report only lengths, tags, and error codes—never raw PSKs, DPAPI bytes, white-box bytes, or OpenSSL error strings.
 
-## 4. Experimental Fedora RPM `%check`
+## 4. Experimental Package Build Checks (`RPM`, `DEB`, `Arch`)
 
-[`packaging/fedora/libfprint-goodix-gm168.spec`](../packaging/fedora/libfprint-goodix-gm168.spec) runs the four targeted driver/recovery/SIGFM suites, the full Meson suite, and `tests/test_timeouts.c` with `%{optflags} -std=c11 -Wall -Wextra -Werror`. The package installs only a private runtime library under `/opt/libfprint-gm168`; it neither conflicts with nor provides the system `libfprint` SONAME.
+Every packaging helper runs the four targeted driver/recovery/SIGFM suites, the
+full Meson suite, and `tests/test_timeouts.c` (`-std=c11 -Wall -Wextra -Werror`)
+during the isolated package build, and verifies non-conflict coexistence with
+system `libfprint`:
 
-Run the reproducible Fedora 45 build without installing the result:
+- **Fedora 45 RPM (`packaging/fedora/build-rpm.sh`)**: checks `%{optflags}`,
+  private `/opt/libfprint-gm168/lib64`, `libssl.so.3` `Requires`, absence of
+  `Conflicts`/`Provides` against `libfprint`, and `60-goodix-gm168-rpm.conf`.
+- **Ubuntu 24.04 / Debian 12 / Debian 13 `.deb` (`packaging/debian/build-deb.sh`)**:
+  checks OpenSSL 3 / OpenCV 4, `readelf -d` (`libssl.so.3` and no
+  `libssl.so.4`), `dpkg-shlibdeps` `Depends`, private `/opt/libfprint-gm168/lib`,
+  absence of `Conflicts`/`Replaces`/`Provides` against `libfprint`, and
+  `60-goodix-gm168-deb.conf` (`LD_LIBRARY_PATH` only, no `OPENSSL_CONF` or
+  `ReadWritePaths`).
+- **Arch Linux (`packaging/arch/build-arch.sh`, non-root)**: runs `makepkg`
+  `check()`, verifies private `/opt/libfprint-gm168/lib`, absence of
+  `provides`/`conflicts`/`replaces` against `libfprint`, `.PKGINFO` deps, and
+  `60-goodix-gm168-arch.conf`.
+
+Build locally without installing the results:
 
 ```bash
+# Fedora 45
 ./packaging/fedora/build-rpm.sh ./dist
+
+# Ubuntu 24.04 / Debian 12 / Debian 13
+./packaging/debian/build-deb.sh ./dist
+
+# Arch Linux (as non-root user)
+./packaging/arch/build-arch.sh ./dist
 ```
 
-The helper uses a temporary RPM topdir, verifies pinned upstream commit `80a4b5ec612892c5c056c48dddaa561452cf37ec`, and leaves the binary RPM, SRPM, and `SHA256SUMS` in `dist/`. GitHub Actions repeats this build in a `fedora:45` container and publishes prerelease assets on `v*` tags. These are offline build/test results only; the CI runners do not access a physical sensor.
+`.github/workflows/release-rpm.yml` (`Release Packages`) runs all five clean
+container builds (`fedora:45`, `ubuntu:24.04`, `debian:12`, `debian:13`,
+`archlinux:latest`), validates package metadata/drop-ins and unified
+`SHA256SUMS`, and publishes prerelease assets on `v*` tags. These are offline
+build/test results only; the CI runners do not access a physical sensor, and no
+physical Ubuntu, Debian, or Arch hardware installation has been run yet.
 
 ## 5. Safe User-Executed Hardware Validation
 
@@ -158,7 +187,7 @@ Only the device owner should execute live hardware tests on a physical `27c6:589
 1. Connect AC power and close any virtual machines or USB-passthrough sessions.
 2. Confirm the sensor is running `GFUSB_GM168SEC_APP_10036` (never flash experimental firmware).
 3. Ensure the udev `uaccess` rule (`packaging/udev/70-goodix-gm168.rules`) is installed if running standalone `libfprint` tools as a non-root user, or use an isolated `$GOODIX_GM168_DIR` (`0700`) for non-root testing.
-4. On **Fedora 45**, ensure the `fprintd` systemd drop-in sets `Environment=OPENSSL_CONF=/etc/pki/tls/openssl3.cnf` (scoped strictly to `fprintd.service`; do not weaken system-wide `crypto-policies`).
+4. On **Fedora 45**, ensure the `fprintd` systemd drop-in sets `Environment=OPENSSL_CONF=/etc/pki/tls/openssl3.cnf` (scoped strictly to `fprintd.service`; do not weaken system-wide `crypto-policies`). Debian, Ubuntu, and Arch drop-ins set `LD_LIBRARY_PATH` only and do not require `OPENSSL_CONF`.
 5. **Do not** enable `GM168_DUMP_FRAMES` or `GM168_LOG_DIR` unless actively debugging locally; never upload raw outputs.
 
 ### Recommended Manual Validation Sequence

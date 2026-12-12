@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+
+_gm168_reload_udev() {
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules >/dev/null 2>&1 || :
+        udevadm trigger --subsystem-match=usb --attr-match=idVendor=27c6 --attr-match=idProduct=589a >/dev/null 2>&1 || :
+    fi
+}
+
+_gm168_reload_fprintd() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        systemctl try-restart fprintd.service >/dev/null 2>&1 || :
+    fi
+}
+
+post_install() {
+    _gm168_reload_udev
+    _gm168_reload_fprintd
+}
+
+post_upgrade() {
+    _gm168_reload_udev
+    _gm168_reload_fprintd
+}
+
+post_remove() {
+    # Never delete /etc/goodix-gm168/psk.bin or /var/lib/fprint templates.
+    _gm168_reload_udev
+    _gm168_reload_fprintd
+}

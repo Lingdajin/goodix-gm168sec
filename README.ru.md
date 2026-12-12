@@ -6,45 +6,88 @@
 
 <p>Драйвер для сканера отпечатков <strong>Goodix GM168SEC</strong> (<code>27c6:589a</code>) в Linux.<br>Работает через <code>libfprint</code> и <code>fprintd</code>, использует OpenSSL 3 и SIGFM.</p>
 
-<p><a href="https://github.com/mrcook1e-ai/goodix-gm168sec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mrcook1e-ai/goodix-gm168sec/ci.yml?style=flat-square&amp;label=CI" alt="Статус CI"></a> <a href="https://github.com/mrcook1e-ai/goodix-gm168sec/releases"><img src="https://img.shields.io/badge/Fedora_45-RPM-050505?style=flat-square&amp;labelColor=2A2A2A" alt="RPM-релиз для Fedora 45"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--2.1--or--later-050505?style=flat-square&amp;labelColor=2A2A2A" alt="Лицензия: LGPL-2.1-or-later"></a></p>
+<p><a href="https://github.com/mrcook1e-ai/goodix-gm168sec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mrcook1e-ai/goodix-gm168sec/ci.yml?style=flat-square&amp;label=CI" alt="Статус CI"></a> <a href="https://github.com/mrcook1e-ai/goodix-gm168sec/releases"><img src="https://img.shields.io/badge/Packages-RPM_%7C_DEB_%7C_Arch-050505?style=flat-square&amp;labelColor=2A2A2A" alt="Пакеты RPM, DEB и Arch"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--2.1--or--later-050505?style=flat-square&amp;labelColor=2A2A2A" alt="Лицензия: LGPL-2.1-or-later"></a></p>
 
 <p><a href="docs/ru/README.md"><strong>Документация</strong></a> · <a href="docs/ru/BRANDING.md">Айдентика</a> · <a href="CONTRIBUTING.ru.md">Участие</a></p>
 
 > Проект экспериментальный. Подтверждён только сканер `27c6:589a` с прошивкой
 > `GFUSB_GM168SEC_APP_10036`. Не отключайте вход по паролю.
 
-## Установка на Fedora 45 (x86_64)
+## Установка (`x86_64` / `amd64`)
 
-Собирать ничего не нужно:
+Готовые пакеты для Fedora 45, Ubuntu 24.04, Debian 12/13 и Arch Linux публикуются
+на [странице релизов](https://github.com/mrcook1e-ai/goodix-gm168sec/releases):
 
-1. Скачайте файл **`libfprint-goodix-gm168-0.2.1-...fc45.x86_64.rpm`** со
-   [страницы релизов](https://github.com/mrcook1e-ai/goodix-gm168sec/releases).
-2. Установите его:
+### Fedora 45 (`.rpm`)
 
-   ```bash
-   sudo dnf install ./libfprint-goodix-gm168-0.2.1-*.fc45.x86_64.rpm
-   ```
+```bash
+sudo dnf install ./libfprint-goodix-gm168-0.2.2-*.fc45.x86_64.rpm
+```
 
-3. Переподключите сканер, если он внешний. Затем добавьте палец через настройки
-   системы или командой:
+Устанавливает приватную библиотеку в `/opt/libfprint-gm168/lib64` и drop-in
+`/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-rpm.conf`.
 
-   ```bash
-   fprintd-enroll -f right-thumb
-   ```
+### Ubuntu 24.04 / Debian 12 / Debian 13 (`.deb`)
 
-4. Проверьте распознавание:
+Скачайте `libfprint-goodix-gm168_0.2.2-1~<distro>_amd64.deb` (`<distro>` —
+`ubuntu24.04`, `debian12` или `debian13`) и установите:
 
-   ```bash
-   fprintd-verify -f right-thumb
-   ```
+```bash
+sudo apt install ./libfprint-goodix-gm168_0.2.2-1~<distro>_amd64.deb
+```
 
-RPM сам устанавливает правило udev и настройку `fprintd`. Если `fprintd` уже был
-запущен, установщик перезапустит его.
+Устанавливает приватную библиотеку в `/opt/libfprint-gm168/lib` и drop-in
+`/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf`, не
+конфликтуя с системным `libfprint` и не заменяя его.
+
+### Arch Linux (`.pkg.tar.zst` или `PKGBUILD`)
+
+Вариант А — установка готового пакета:
+
+```bash
+sudo pacman -U ./libfprint-goodix-gm168-0.2.2-1-x86_64.pkg.tar.zst
+```
+
+Вариант Б — локальная сборка через `makepkg` (поместите `PKGBUILD` и
+`goodix-gm168.install` из релиза или `packaging/arch/` в отдельный каталог):
+
+```bash
+makepkg -si
+```
+
+> **Обновления rolling-релизов Arch**: в Arch Linux периодически меняется
+> версия библиотек `opencv`. Если после обновления системы готовый
+> `.pkg.tar.zst` перестанет запускаться из-за ABI `opencv`, пересоберите пакет
+> локально из `PKGBUILD` (`makepkg -si`).
+
+Устанавливает приватную библиотеку в `/opt/libfprint-gm168/lib` и drop-in
+`/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf`, не
+конфликтуя с системным `libfprint` и не предоставляя его `provides`.
+
+### Регистрация и проверка отпечатка
+
+Переподключите сканер, если он внешний. Затем добавьте палец через настройки
+системы или командами:
+
+```bash
+fprintd-enroll -f right-thumb
+fprintd-verify -f right-thumb
+```
+
+Каждый пакет устанавливает правило udev и настраивает `fprintd`. Если `fprintd`
+уже запущен, установщик перезапустит его.
 
 ### Что важно знать
 
 - Системный `libfprint` **не заменяется**. Драйвер лежит отдельно в
-  `/opt/libfprint-gm168`, а настройка применяется только к `fprintd.service`.
+  `/opt/libfprint-gm168` (`/opt/libfprint-gm168/lib64` в Fedora;
+  `/opt/libfprint-gm168/lib` в Ubuntu/Debian/Arch), а настройка применяется
+  только к `fprintd.service`.
+- **Граница проверки по дистрибутивам**: на одном устройстве с Fedora 45
+  выполнена живая проверка работы драйвера; пакеты для Ubuntu 24.04,
+  Debian 12/13 и Arch Linux собраны в контейнерах и проверены **только
+  автономными тестами** до появления проверок пользователями на реальном
+  оборудовании `27c6:589a`.
 - Эта сборка содержит драйвер **только для GM168**. Пока установлен пакет,
   `fprintd` не должен использоваться с другими моделями сканеров.
 - Старые шаблоны NBIS несовместимы с SIGFM. Если палец был добавлен старой
@@ -69,18 +112,18 @@ Windows или ручное восстановление ключа обычно
 
 ## Удаление
 
-```bash
-sudo dnf remove libfprint-goodix-gm168
-```
+- **Fedora**: `sudo dnf remove libfprint-goodix-gm168`
+- **Ubuntu / Debian**: `sudo apt remove libfprint-goodix-gm168` (или `purge`)
+- **Arch Linux**: `sudo pacman -R libfprint-goodix-gm168`
 
-После удаления `fprintd` снова использует системный `libfprint`. Файлы в
-`/etc/goodix-gm168` и сохранённые шаблоны отпечатков пакет не удаляет.
+После удаления `fprintd` снова использует системный `libfprint`. Файл
+`/etc/goodix-gm168/psk.bin` и сохранённые шаблоны отпечатков пакеты не удаляют.
 
 ## Текущее состояние
 
-На одном устройстве `27c6:589a` (`GFUSB_GM168SEC_APP_10036`) после полного
-сброса шаблонов и чистой изолированной переустановки RPM `0.2.1` живая
-проверка владельцем показала:
+На Fedora 45 с одним устройством `27c6:589a` (`GFUSB_GM168SEC_APP_10036`) после
+полного сброса шаблонов и чистой изолированной переустановки RPM `0.2.1` (в
+`0.2.2` код драйвера и SIGFM не менялся) живая проверка владельцем показала:
 
 - зарегистрированы `2` шаблона пальцев (по `20/20` этапов; `5` отклонений
   повторов при баллах `27..51`, перекрывающиеся касания до `24 < 25` приняты);
@@ -105,10 +148,10 @@ fast path по `CLOCK_BOOTTIME`, проверенное только автон�
 
 ## Сборка из исходников и технические детали
 
-Пользователю Fedora достаточно RPM выше. Если хотите разобраться или помочь с
-разработкой:
+Готовые пакеты выше покрывают Fedora 45, Ubuntu 24.04, Debian 12/13 и Arch
+Linux. Если хотите собрать пакет локально или помочь с разработкой:
 
-- [INSTALL.md](INSTALL.md) — зависимости, сборка и локальная сборка RPM;
+- [INSTALL.md](INSTALL.md) — зависимости, сборка и локальная сборка пакетов;
 - [docs/README.md](docs/README.md) — все технические материалы;
 - [Архитектура](docs/ARCHITECTURE.md) и [state machines](docs/STATE-MACHINES.md);
 - [USB/TLS protocol](docs/PROTOCOL.md);

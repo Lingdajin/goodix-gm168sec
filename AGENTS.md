@@ -10,8 +10,8 @@ Keep changes strictly separated by responsibility:
 - `patches/libfprint-v1.94.100-integration.patch` — Integration patch against pinned upstream `libfprint v1.94.100` (`80a4b5ec612892c5c056c48dddaa561452cf37ec`). Houses `libfprint/sigfm/*`, core `FPI_PRINT_SIGFM` hooks, `tests/test-fpi-sigfm.c`, `tests/test-goodix-gm168-frame-layout.c`, OpenSSL 3 build policy (`>= 3.0, < 4.0`), `libfprint/meson.build` / `tests/meson.build` driver wiring, and `fprint-list-udev-hwdb.c` allowlist cleanup.
 - `tools/apply-overlay.sh` — Enforces clean `v1.94.100` target checkout, copies `driver/*` and `tests/test-goodix-gm168-psk-recovery.c`, checks and applies `patches/libfprint-v1.94.100-integration.patch`.
 - `tests/` — Standalone compile-time timeout/background contract plus runtime checks (`tests/test_timeouts.c`): `_Static_assert` pins on `driver/gm168_timeouts.h` (including the `GM168_CAPTURE_SETTLE_MS` default and clamp range), `driver/gm168_lifecycle.h` (`GM168_SUSPEND_JUMP_MS`, `GM168_INIT_BG_RETRY_MIN_BUDGET_MS`, and `INIT` deadline ordering), and `GM168_BG_MIN_MEAN_DEFAULT`, `GM168_RAW_RANK_BLOCK_PX`, `GM168_RAW_RANK_MAX_BLOCKS`, and `GM168_RAW_RANK_MIN_DEFAULT` from `driver/gm168_capture_policy.h`, the runtime cancellation/fast-path/suspend/`INIT_BG` lifecycle predicate matrix (`test_lifecycle_policy()`), and synthetic-buffer runtime checks of the dual-frame pick (`gm168_dual_pick`), effective rank (`gm168_effective_rank`), block-local raw rank (`gm168_raw_rank`), and pre-stretch signal floor (`gm168_raw_signal_ok`) helpers. PSK recovery tests (`tests/test-goodix-gm168-psk-recovery.c`), SIGFM tests (`tests/test-fpi-sigfm.c`, `libfprint/sigfm/tests.cpp`), and the packed-frame layout test (`tests/test-goodix-gm168-frame-layout.c`) run inside the patched `libfprint` build tree.
-- `packaging/` — Udev `uaccess` rule (`packaging/udev/70-goodix-gm168.rules`), isolated Fedora 45 RPM spec (`packaging/fedora/libfprint-goodix-gm168.spec`), reproducible RPM helper (`packaging/fedora/build-rpm.sh`), and `fprintd` drop-in (`packaging/fedora/fprintd-goodix-gm168.conf`). The RPM keeps the private library in `/opt/libfprint-gm168` and must not replace/provide/conflict with system `libfprint`.
-- `.github/workflows/release-rpm.yml` — Fedora 45 container build, offline RPM checks/artifacts, and `v*` tag prerelease publication. CI never performs live hardware validation.
+- `packaging/` — Udev `uaccess` rule (`packaging/udev/70-goodix-gm168.rules`), isolated Fedora 45 RPM packaging (`packaging/fedora/{libfprint-goodix-gm168.spec,build-rpm.sh,fprintd-goodix-gm168.conf}`), Debian/Ubuntu `.deb` packaging (`packaging/debian/{build-deb.sh,fprintd-goodix-gm168.conf,postinst,postrm}`), and Arch Linux packaging (`packaging/arch/{PKGBUILD,build-arch.sh,fprintd-goodix-gm168.conf,goodix-gm168.install}`). Every package keeps the private runtime in `/opt/libfprint-gm168` (`/opt/libfprint-gm168/lib64` on Fedora; `/opt/libfprint-gm168/lib` on Debian/Ubuntu/Arch), installs a scoped `fprintd` drop-in (`LD_LIBRARY_PATH`, plus `OPENSSL_CONF` on Fedora only; no `ReadWritePaths`), preserves `/etc/goodix-gm168/psk.bin`, and must not replace/provide/conflict with system `libfprint`.
+- `.github/workflows/release-rpm.yml` (`Release Packages`) — Clean container builds and offline package metadata checks for Fedora 45 RPM/SRPM, Ubuntu 24.04 / Debian 12 / Debian 13 `.deb`, and Arch Linux `.pkg.tar.zst` + `PKGBUILD` / `goodix-gm168.install`, unified `SHA256SUMS` generation, and `v*` tag prerelease publication. CI never performs live hardware validation.
 - `docs/` & root policies (`README.md` (English), `README.ru.md` (Russian), `INSTALL.md`, `CHANGELOG.md`, `CONTRIBUTING.md` (English), `CONTRIBUTING.ru.md` (Russian), `SECURITY.md`, `NOTICE`) — Curated technical documentation and safety boundaries. Keep both user and contribution guides synchronized and retain their RU/EN language switches; preserve complete credits in the user guides.
 
 Never recreate legacy `src/`, `gm168_cal.h`, Windows Frida/unseal scripts, or experimental `10019` / `0xE0` flash scripts in this repository.
@@ -68,20 +68,37 @@ rm -f /tmp/test_timeouts
 git diff --check
 ```
 
-For Fedora packaging or release-workflow changes, additionally build without
-installing the result and inspect its metadata/contents:
+For Fedora, Debian/Ubuntu, or Arch packaging or release-workflow changes,
+additionally build in an isolated directory without installing the result and
+inspect the generated package metadata/contents:
 
 ```bash
+# Fedora RPM / SRPM
 ./packaging/fedora/build-rpm.sh ./dist
 (cd ./dist && sha256sum -c SHA256SUMS)
 rpm -qpi ./dist/*x86_64.rpm
 rpm -qpl ./dist/*x86_64.rpm
+
+# Ubuntu 24.04 / Debian 12 / Debian 13 .deb (on Debian/Ubuntu host/container)
+./packaging/debian/build-deb.sh ./dist
+(cd ./dist && sha256sum -c SHA256SUMS)
+dpkg-deb -I ./dist/*.deb
+dpkg-deb -c ./dist/*.deb
+
+# Arch Linux .pkg.tar.zst (as non-root user on Arch host/container)
+./packaging/arch/build-arch.sh ./dist
+(cd ./dist && sha256sum -c SHA256SUMS)
+bsdtar -xOf ./dist/*.pkg.tar.zst .PKGINFO
+bsdtar -tf ./dist/*.pkg.tar.zst
 ```
 
-The binary RPM must contain only the private `/opt/libfprint-gm168` library
-runtime, documentation, the udev rule, and the scoped `fprintd` drop-in—never a
-system `/usr/lib*/libfprint` replacement, global `ldconfig` override, PSK,
-calibration file, or live-hardware artifact.
+Every binary package must contain only the private `/opt/libfprint-gm168`
+library runtime (`libfprint-2.so.2*` without unversioned `.so`, headers,
+pkgconfig, GIR, or share leftovers), documentation, the udev rule, `0700`
+`/etc/goodix-gm168`, and the scoped `fprintd` drop-in (no `ReadWritePaths`)—never
+a system `/usr/lib*/libfprint` replacement, `Conflicts`/`Provides`/`Replaces`
+against `libfprint`, global `ldconfig` override, PSK, calibration file, or
+live-hardware artifact.
 
 ### 3. Memory and Zeroization Checks
 

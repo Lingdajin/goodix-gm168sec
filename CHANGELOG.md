@@ -4,6 +4,55 @@ All notable changes to the `goodix-gm168` overlay are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2-experimental] - 2026-12-12
+
+### Added
+- Debian/Ubuntu packaging under `packaging/debian/` (`build-deb.sh`,
+  `fprintd-goodix-gm168.conf`, `postinst`, `postrm`) building isolated
+  `libfprint-goodix-gm168_0.2.2-1~<distro>_amd64.deb` packages for Ubuntu 24.04
+  (`ubuntu24.04`), Debian 12 (`debian12`), and Debian 13 (`debian13`) via
+  `dpkg-shlibdeps`. Installs the private runtime under `/opt/libfprint-gm168/lib`,
+  drop-in `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf`
+  (`LD_LIBRARY_PATH` only, no `OPENSSL_CONF`, no `ReadWritePaths`),
+  `70-goodix-gm168.rules`, and `0700` `/etc/goodix-gm168` with no
+  `Conflicts`/`Replaces`/`Provides` against system `libfprint`.
+- Arch Linux packaging under `packaging/arch/` (`PKGBUILD`,
+  `goodix-gm168.install`, `fprintd-goodix-gm168.conf`, `build-arch.sh`) building
+  isolated `libfprint-goodix-gm168-0.2.2-1-x86_64.pkg.tar.zst` plus `PKGBUILD`
+  and `goodix-gm168.install`. Installs the private runtime under
+  `/opt/libfprint-gm168/lib`, drop-in
+  `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf`
+  (`LD_LIBRARY_PATH` only, no `OPENSSL_CONF`, no `ReadWritePaths`),
+  `70-goodix-gm168.rules`, and `0700` `/etc/goodix-gm168` with no
+  `provides`/`conflicts`/`replaces` against `libfprint`, preserving
+  `/etc/goodix-gm168/psk.bin` and `/var/lib/fprint` templates on upgrade/removal.
+
+### Changed
+- Bumped Fedora RPM packaging (`packaging/fedora/build-rpm.sh`,
+  `packaging/fedora/libfprint-goodix-gm168.spec`) to `0.2.2-1`.
+- Expanded `.github/workflows/release-rpm.yml` (`Release Packages`) to build
+  Fedora 45 RPM/SRPM, Ubuntu 24.04 / Debian 12 / Debian 13 `.deb`, and Arch
+  Linux `.pkg.tar.zst` + `PKGBUILD` / `goodix-gm168.install` assets in clean
+  containers, run offline metadata/isolation checks, generate unified
+  `SHA256SUMS`, and publish prereleases on `v*` tags.
+- Added packaging script syntax checks (`bash -n` across `packaging/*/*.sh`,
+  `packaging/debian/{postinst,postrm}`, `packaging/arch/goodix-gm168.install`,
+  and `sh -n` on `postinst` / `postrm`) to `test-ubuntu` in
+  `.github/workflows/ci.yml`.
+- Updated `README.md`, `README.ru.md`, `INSTALL.md`, `AGENTS.md`,
+  `docs/DEVELOPMENT.md`, `docs/TESTING.md`, `docs/README.md`, and
+  `docs/ru/README.md` with multi-distro isolated package install/build
+  instructions and rolling Arch `opencv` rebuild guidance.
+
+### Validation
+- `0.2.2-experimental` makes no C/C++ driver or SIGFM changes relative to
+  `0.2.1-experimental` (the single-device `27c6:589a` `GFUSB_GM168SEC_APP_10036`
+  live validation documented under `0.2.1-experimental` stands on Fedora 45 for
+  driver and matcher behavior).
+- Multi-distro `.deb` and Arch Linux packaging scripts and metadata checks are
+  verified **offline / in clean containers only**; no physical Ubuntu, Debian, or
+  Arch hardware installation has been executed yet.
+
 ## [0.2.1-experimental] - 2026-12-12
 
 ### Added

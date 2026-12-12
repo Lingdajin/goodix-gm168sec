@@ -36,6 +36,23 @@ sudo dnf install \
   gobject-introspection-devel
 ```
 
+### Ubuntu 24.04 / Debian 12 / Debian 13 package installation
+
+```bash
+sudo apt update && sudo apt install -y \
+  git tar bzip2 meson ninja-build pkg-config gcc g++ patch diffutils \
+  dpkg-dev fakeroot libglib2.0-dev libgusb-dev libpixman-1-dev \
+  libssl-dev libopencv-dev doctest-dev libcairo2-dev binutils
+```
+
+### Arch Linux package installation
+
+```bash
+sudo pacman -S --needed \
+  base-devel git meson ninja pkgconf diffutils patch bzip2 \
+  glib2 glib2-devel libgusb pixman openssl opencv doctest cairo fprintd
+```
+
 Confirm pkg-config sees OpenSSL 3 and OpenCV 4:
 
 ```bash
@@ -181,41 +198,111 @@ sudo restorecon -Rv /var/log/goodix-gm168
 
 Use `semanage fcontext -m` instead of `-a` if that local rule already exists. Keep diagnostic logs outside the public repository and never publish packet captures, fingerprint images, templates, or secrets. Omit `GM168_LOG_DIR` when file diagnostics are not needed.
 
-## Fedora 45 RPM (experimental)
+## Distribution Packages (experimental)
 
-For normal Fedora 45 `x86_64` use, download the binary RPM from the project
-[Releases page](https://github.com/mrcook1e-ai/goodix-gm168sec/releases) and run:
+Prebuilt isolated packages are published on the
+[Releases page](https://github.com/mrcook1e-ai/goodix-gm168sec/releases). Every
+package installs only the `goodix_gm168` private `libfprint` runtime under
+`/opt/libfprint-gm168` (`/opt/libfprint-gm168/lib64` on Fedora;
+`/opt/libfprint-gm168/lib` on Ubuntu/Debian/Arch), the udev rule, and a
+`fprintd.service` drop-in. None replaces, conflicts with, or provides the
+system `libfprint`, adds a global `ldconfig` path, or deletes
+`/etc/goodix-gm168/psk.bin` and `/var/lib/fprint/` templates on upgrade or
+removal.
+
+Only `goodix_gm168` is enabled in these private builds; do not use the same
+`fprintd` instance for other fingerprint reader models while a package is
+installed. Fedora 45 has owner single-device live validation; **Ubuntu 24.04,
+Debian 12/13, and Arch Linux packages are container-built and offline-tested
+only** until users validate them on physical hardware.
+
+### Fedora 45 (`x86_64` `.rpm`)
 
 ```bash
-sudo dnf install ./libfprint-goodix-gm168-0.2.1-*.fc45.x86_64.rpm
+sudo dnf install ./libfprint-goodix-gm168-0.2.2-*.fc45.x86_64.rpm
 ```
 
-The package installs the private library under `/opt/libfprint-gm168`, the udev
-rule, and `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-rpm.conf`.
-The drop-in scopes `LD_LIBRARY_PATH` and the OpenSSL 3 configuration to
-`fprintd.service`; it does not replace system `libfprint` or add a global
-`ldconfig` path. An active `fprintd` is restarted after installation and after
-final package removal.
+Installs `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-rpm.conf`,
+setting `LD_LIBRARY_PATH=/opt/libfprint-gm168/lib64` and
+`OPENSSL_CONF=/etc/pki/tls/openssl3.cnf` strictly for `fprintd.service`.
 
-Only `goodix_gm168` is enabled in this private libfprint build. Do not use the
-same `fprintd` instance for other fingerprint reader models while the package is
-installed. Existing files in `/etc/goodix-gm168` and enrolled templates are not
-removed with the RPM.
+#### Build the RPM locally
 
-### Build the RPM locally
-
-Install the build requirements above plus `rpm-build` and `bzip2`, then run from
-the repository root:
+Install the Fedora build requirements above plus `rpm-build` and `bzip2`, then
+run from the repository root:
 
 ```bash
 sudo dnf install rpm-build bzip2 redhat-rpm-config systemd-rpm-macros systemd-udev
 ./packaging/fedora/build-rpm.sh ./dist
-cd dist
-sha256sum -c SHA256SUMS
+cd dist && sha256sum -c SHA256SUMS
 ```
 
-The helper verifies the exact pinned upstream commit, creates pristine upstream
-and overlay source archives, runs the RPM `%check` suites, and writes the binary
-RPM, SRPM, and checksums to `dist/`. It does not install the package or access a
-fingerprint reader. The same helper runs in the GitHub Actions release workflow
-on `v*` tags; CI publishes a prerelease without performing live hardware tests.
+### Ubuntu 24.04 / Debian 12 / Debian 13 (`amd64` `.deb`)
+
+Download `libfprint-goodix-gm168_0.2.2-1~<distro>_amd64.deb` (`<distro>` is
+`ubuntu24.04`, `debian12`, or `debian13`) and install:
+
+```bash
+sudo apt install ./libfprint-goodix-gm168_0.2.2-1~<distro>_amd64.deb
+```
+
+Installs `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-deb.conf`,
+setting `Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only (no
+`OPENSSL_CONF` and no `ReadWritePaths`).
+
+#### Build the `.deb` locally
+
+Install the Debian/Ubuntu build requirements above, then run from the
+repository root:
+
+```bash
+./packaging/debian/build-deb.sh ./dist
+cd dist && sha256sum -c SHA256SUMS
+```
+
+The script detects `<distro>` from `/etc/os-release` (override with
+`DISTRO_TAG=...`), verifies OpenSSL 3 and OpenCV 4, applies the overlay in an
+isolated temporary directory, runs the targeted, full, and standalone contract
+suites, resolves shared-library dependencies via `dpkg-shlibdeps`, and writes
+the `.deb` and `SHA256SUMS`.
+
+### Arch Linux (`x86_64`)
+
+Install the prebuilt package or build locally with `makepkg`:
+
+```bash
+# Option A: prebuilt package
+sudo pacman -U ./libfprint-goodix-gm168-0.2.2-1-x86_64.pkg.tar.zst
+
+# Option B: build from PKGBUILD + goodix-gm168.install in a clean directory
+makepkg -si
+```
+
+> **Rolling `opencv` upgrades on Arch Linux**: Arch updates `opencv` sonames
+> periodically. If a system upgrade breaks OpenCV shared-library linkage for a
+> prebuilt `.pkg.tar.zst`, rebuild from `PKGBUILD` (`makepkg -si`) against the
+> installed `opencv`.
+
+Installs `/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf`,
+setting `Environment=LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only (no
+`OPENSSL_CONF` and no `ReadWritePaths`).
+
+#### Build the Arch package locally
+
+As a **non-root** user (`makepkg` refuses to run as root), install the Arch
+build requirements above and run from the repository root:
+
+```bash
+./packaging/arch/build-arch.sh ./dist
+cd dist && sha256sum -c SHA256SUMS
+```
+
+The helper clones pinned `libfprint v1.94.100`, verifies `HEAD`, runs
+`makepkg` in an isolated temporary workspace (executing `check()` including
+targeted/full `meson test` and `tests/test_timeouts.c`), and copies the
+`.pkg.tar.zst`, `PKGBUILD`, `goodix-gm168.install`, and `SHA256SUMS` to `dist/`.
+
+All package helpers and `.github/workflows/release-rpm.yml` verify the exact
+pinned upstream commit `80a4b5ec612892c5c056c48dddaa561452cf37ec`, run offline
+tests without touching the host system, and publish prerelease assets on `v*`
+tags without performing live hardware tests.

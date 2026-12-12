@@ -18,9 +18,13 @@
   synthetic tests for `driver/gm168_lifecycle.h` and `driver/gm168_capture_policy.h`
 - `tests/test-goodix-gm168-psk-recovery.c` — synthetic DPAPI/TLV/OpenSSL and E4
   reply tests; Meson links the pure recovery module without accessing USB
-- `packaging/` — `uaccess` udev rule, isolated Fedora 45 RPM spec, reproducible
-  `packaging/fedora/build-rpm.sh` helper, and `fprintd` systemd drop-in
-- `.github/workflows/release-rpm.yml` — Fedora 45 RPM build/test workflow and
+- `packaging/` — `uaccess` udev rule (`packaging/udev/70-goodix-gm168.rules`),
+  isolated Fedora 45 RPM packaging (`packaging/fedora/`), Ubuntu/Debian `.deb`
+  packaging (`packaging/debian/`), and Arch Linux `PKGBUILD`/`.pkg.tar.zst`
+  packaging (`packaging/arch/`), each with a scoped `fprintd` systemd drop-in
+- `.github/workflows/release-rpm.yml` (`Release Packages`) — Fedora 45 RPM/SRPM,
+  Ubuntu 24.04 / Debian 12 / Debian 13 `.deb`, and Arch Linux `.pkg.tar.zst`
+  container builds, offline metadata checks, unified `SHA256SUMS`, and
   tag-driven GitHub prerelease publication (offline CI only)
 
 ## Applying and testing changes
@@ -51,32 +55,80 @@ rm -f /tmp/test_timeouts
 To verify `libfprint` links only OpenSSL 3 (`libssl.so.3` / `libcrypto.so.3`) on
 Fedora 45, inspect `ldd build/libfprint/libfprint-2.so.2*`.
 
-## Building the Fedora 45 RPM
+## Building distribution packages
 
-Install the normal build dependencies plus `rpm-build` and `bzip2`, then run:
+All package helpers clone and verify pinned upstream commit
+`80a4b5ec612892c5c056c48dddaa561452cf37ec`, run inside isolated temporary
+directories without modifying the host system, execute the targeted and full
+Meson suites plus `tests/test_timeouts.c`, strip unversioned `.so`, headers,
+pkgconfig, GIR, and share leftovers from `/opt/libfprint-gm168`, and emit
+`SHA256SUMS` without installing the packages.
+
+### Fedora 45 RPM / SRPM
+
+Install the Fedora build dependencies plus `rpm-build` and `bzip2`, then run:
 
 ```bash
 ./packaging/fedora/build-rpm.sh ./dist
 ```
 
-The helper clones and verifies pinned upstream commit
-`80a4b5ec612892c5c056c48dddaa561452cf37ec`, archives the current overlay without
-local build trees or device data, and invokes `rpmbuild -ba` in a temporary
-topdir. The spec runs targeted and full Meson tests plus the standalone timeout
-contract. Outputs are the `x86_64` RPM, SRPM, and `SHA256SUMS`; the helper never
-installs them.
+The runtime library is intentionally private to `/opt/libfprint-gm168/lib64`.
+Keep `__provides_exclude_from` so its SONAME does not satisfy system
+`libfprint` dependencies, while retaining automatic `Requires` generation for
+OpenSSL 3, OpenCV, GLib, and other runtime libraries. The systemd drop-in
+(`60-goodix-gm168-rpm.conf`) lives in `%{_unitdir}/fprintd.service.d/`, sets
+`LD_LIBRARY_PATH` and `OPENSSL_CONF=/etc/pki/tls/openssl3.cnf`, and omits
+`ReadWritePaths`; user overrides remain under `/etc/systemd/`. Do not add global
+`ldconfig` configuration or reintroduce `Conflicts: libfprint`.
 
-The runtime library is intentionally private to `/opt/libfprint-gm168`. Keep
-`__provides_exclude_from` so its SONAME does not satisfy system `libfprint`
-dependencies, but do not suppress automatic `Requires` generation for OpenSSL 3,
-OpenCV, GLib, and other runtime libraries. The systemd drop-in belongs in
-`%{_unitdir}/fprintd.service.d/`; user overrides remain under `/etc/systemd/`.
-Do not add global `ldconfig` configuration or reintroduce `Conflicts: libfprint`.
+### Ubuntu 24.04 / Debian 12 / Debian 13 `.deb`
 
-`.github/workflows/release-rpm.yml` runs the same helper in a `fedora:45`
-container. A pushed `v*` tag publishes a prerelease through `gh`; manual
-`workflow_dispatch` performs only the build and artifact upload. Neither path
-accesses hardware.
+```bash
+./packaging/debian/build-deb.sh ./dist
+```
+
+Detects `<distro>` from `/etc/os-release` (or uses `$DISTRO_TAG`), verifies
+`openssl >= 3.0, < 4.0` and `opencv4 >= 4.5.0`, builds into
+`/opt/libfprint-gm168/lib`, asserts `libssl.so.3` (and not `libssl.so.4`) in
+`readelf -d`, computes shared-library `Depends` via `dpkg-shlibdeps`, installs
+`60-goodix-gm168-deb.conf` (`LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only,
+no `OPENSSL_CONF`, no `ReadWritePaths`), preserves `/etc/goodix-gm168/psk.bin`
+and `/var/lib/fprint/` across remove/purge, and outputs
+`libfprint-goodix-gm168_<ver>-1~<distro>_amd64.deb` without
+`Conflicts`/`Replaces`/`Provides` against `libfprint`.
+
+### Arch Linux `.pkg.tar.zst`
+
+As a **non-root** user (`makepkg` forbids root):
+
+```bash
+./packaging/arch/build-arch.sh ./dist
+```
+
+Packages the working-tree overlay into a local source tarball, invokes
+`makepkg` against `packaging/arch/PKGBUILD` and
+`packaging/arch/goodix-gm168.install` in a temporary directory, builds into
+`/opt/libfprint-gm168/lib`, installs `60-goodix-gm168-arch.conf`
+(`LD_LIBRARY_PATH=/opt/libfprint-gm168/lib` only), omits
+`provides`/`conflicts`/`replaces` against `libfprint`, preserves `psk.bin` and
+templates on upgrade/removal, and writes `.pkg.tar.zst`, `PKGBUILD`,
+`goodix-gm168.install`, and `SHA256SUMS` to `./dist`. Because Arch Linux
+updates `opencv` sonames on a rolling basis, prebuilt `.pkg.tar.zst` users may
+need to rebuild locally via `makepkg -si` when `opencv` advances.
+
+### CI and Release Workflows
+
+- `.github/workflows/ci.yml`: runs `test-ubuntu` (incl. `git diff --check`,
+  `bash -n` on `packaging/*/*.sh`, `packaging/debian/{postinst,postrm}`, and
+  `packaging/arch/goodix-gm168.install`, `sh -n` on `postinst`/`postrm`,
+  C11 contract, Meson tests, and Valgrind) and `test-fedora`.
+- `.github/workflows/release-rpm.yml` (`Release Packages`): builds Fedora 45
+  RPM/SRPM, Ubuntu 24.04 / Debian 12 / Debian 13 `.deb`, and Arch Linux
+  `.pkg.tar.zst` + `PKGBUILD` / `goodix-gm168.install` across clean containers,
+  validates package metadata and drop-in contents, and on `v*` tags generates
+  unified `SHA256SUMS` and publishes a prerelease. Neither workflow accesses
+  physical hardware; `.deb` and Arch packages remain offline/container-verified
+  until tested on live hardware.
 
 ### Mixed Public/Private API Test Linking (`libfprint_static_dep`)
 

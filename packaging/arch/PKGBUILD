@@ -1,0 +1,129 @@
+# Maintainer: mrcook1e <noreply@github.com>
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Experimental isolated libfprint build under /opt/libfprint-gm168 that coexists
+# with the system libfprint package (no Conflicts/Provides against libfprint).
+
+pkgname=libfprint-goodix-gm168
+pkgver=0.2.2
+pkgrel=1
+pkgdesc="Experimental isolated libfprint build with Goodix GM168SEC SIGFM driver"
+arch=('x86_64')
+url="https://github.com/mrcook1e-ai/goodix-gm168sec"
+license=('LGPL-2.1-or-later')
+depends=('fprintd' 'glib2' 'libgusb' 'pixman' 'openssl' 'opencv')
+makedepends=('git' 'meson' 'ninja' 'pkgconf' 'gcc' 'patch' 'diffutils' 'glib2-devel' 'doctest' 'cairo')
+options=('!debug')
+install=goodix-gm168.install
+source=(
+    "goodix-gm168-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}-experimental.tar.gz"
+    "libfprint::git+https://gitlab.freedesktop.org/libfprint/libfprint.git#commit=80a4b5ec612892c5c056c48dddaa561452cf37ec"
+)
+sha256sums=('SKIP' 'SKIP')
+
+_gm168_find_overlay() {
+    local d
+    for d in "$srcdir"/goodix-gm168*; do
+        if [ -d "$d/driver" ] && [ -d "$d/patches" ]; then
+            printf '%s\n' "$d"
+            return 0
+        fi
+    done
+    echo "error: unable to locate extracted goodix-gm168 overlay under $srcdir" >&2
+    return 1
+}
+
+prepare() {
+    local overlay_dir
+    overlay_dir="$(_gm168_find_overlay)"
+
+    local expected="80a4b5ec612892c5c056c48dddaa561452cf37ec"
+    local head
+    head="$(git -C "$srcdir/libfprint" rev-parse --verify HEAD)"
+    if [ "$head" != "$expected" ]; then
+        echo "error: libfprint HEAD ($head) does not match pinned $expected" >&2
+        return 1
+    fi
+
+    local patch_file="$overlay_dir/patches/libfprint-v1.94.100-integration.patch"
+    git -C "$srcdir/libfprint" apply --check "$patch_file"
+    install -d "$srcdir/libfprint/libfprint/drivers/goodix_gm168"
+    install -m 0644 "$overlay_dir/driver/"* "$srcdir/libfprint/libfprint/drivers/goodix_gm168/"
+    install -m 0644 "$overlay_dir/tests/test-goodix-gm168-psk-recovery.c" \
+        "$srcdir/libfprint/tests/test-goodix-gm168-psk-recovery.c"
+    git -C "$srcdir/libfprint" apply "$patch_file"
+}
+
+build() {
+    rm -rf "$srcdir/build"
+    meson setup "$srcdir/build" "$srcdir/libfprint" \
+        --prefix=/opt/libfprint-gm168 \
+        --libdir=lib \
+        --buildtype=debugoptimized \
+        -Ddrivers=goodix_gm168 \
+        -Dudev_rules=disabled \
+        -Dudev_hwdb=disabled \
+        -Dgtk-examples=false \
+        -Ddoc=false \
+        -Dinstalled-tests=false \
+        -Dintrospection=false
+    meson compile -C "$srcdir/build"
+}
+
+check() {
+    local overlay_dir
+    overlay_dir="$(_gm168_find_overlay)"
+
+    meson test -C "$srcdir/build" \
+        goodix-gm168-psk-recovery fpi-sigfm sigfm-tests goodix-gm168-frame-layout \
+        --print-errorlogs
+    meson test -C "$srcdir/build" --print-errorlogs
+
+    # shellcheck disable=SC2086
+    cc -O2 ${CFLAGS:-} -std=c11 -Wall -Wextra -Werror \
+        -I"$srcdir/libfprint/libfprint/drivers/goodix_gm168" \
+        "$overlay_dir/tests/test_timeouts.c" \
+        -o "$srcdir/test_timeouts_check"
+    "$srcdir/test_timeouts_check"
+    rm -f "$srcdir/test_timeouts_check"
+}
+
+package() {
+    local overlay_dir
+    overlay_dir="$(_gm168_find_overlay)"
+
+    DESTDIR="$pkgdir" meson install -C "$srcdir/build"
+
+    # Private runtime only: strip development and desktop-integration artifacts
+    # while keeping libfprint-2.so.2.0.0 and the libfprint-2.so.2 SONAME symlink.
+    rm -f  "$pkgdir/opt/libfprint-gm168/lib/libfprint-2.so"
+    rm -rf "$pkgdir/opt/libfprint-gm168/include"
+    rm -rf "$pkgdir/opt/libfprint-gm168/lib/pkgconfig"
+    rm -rf "$pkgdir/opt/libfprint-gm168/lib/girepository-1.0"
+    rm -rf "$pkgdir/opt/libfprint-gm168/share"
+
+    # Empty private state directory (0700 root:root); user-placed psk.bin
+    # remains unowned and survives package removal.
+    install -d -m 0700 "$pkgdir/etc/goodix-gm168"
+
+    install -D -m 0644 \
+        "$overlay_dir/packaging/udev/70-goodix-gm168.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/70-goodix-gm168.rules"
+    install -D -m 0644 \
+        "$overlay_dir/packaging/arch/fprintd-goodix-gm168.conf" \
+        "$pkgdir/usr/lib/systemd/system/fprintd.service.d/60-goodix-gm168-arch.conf"
+
+    install -D -m 0644 "$overlay_dir/README.md"        "$pkgdir/usr/share/doc/${pkgname}/README.md"
+    install -D -m 0644 "$overlay_dir/README.ru.md"     "$pkgdir/usr/share/doc/${pkgname}/README.ru.md"
+    install -D -m 0644 "$overlay_dir/INSTALL.md"       "$pkgdir/usr/share/doc/${pkgname}/INSTALL.md"
+    install -D -m 0644 "$overlay_dir/NOTICE"           "$pkgdir/usr/share/doc/${pkgname}/NOTICE"
+    install -D -m 0644 "$overlay_dir/SECURITY.md"      "$pkgdir/usr/share/doc/${pkgname}/SECURITY.md"
+    install -D -m 0644 "$overlay_dir/CONTRIBUTING.md"  "$pkgdir/usr/share/doc/${pkgname}/CONTRIBUTING.md"
+    install -D -m 0644 "$overlay_dir/CONTRIBUTING.ru.md" "$pkgdir/usr/share/doc/${pkgname}/CONTRIBUTING.ru.md"
+    install -D -m 0644 "$overlay_dir/CHANGELOG.md"     "$pkgdir/usr/share/doc/${pkgname}/CHANGELOG.md"
+    install -d -m 0755 "$pkgdir/usr/share/doc/${pkgname}/docs"
+    cp -a "$overlay_dir/docs/." "$pkgdir/usr/share/doc/${pkgname}/docs/"
+    find "$pkgdir/usr/share/doc/${pkgname}/docs" -type d -exec chmod 0755 {} +
+    find "$pkgdir/usr/share/doc/${pkgname}/docs" -type f -exec chmod 0644 {} +
+
+    install -D -m 0644 "$overlay_dir/LICENSE" "$pkgdir/usr/share/licenses/${pkgname}/COPYING"
+}
