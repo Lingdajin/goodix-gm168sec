@@ -1,23 +1,36 @@
 <h1>
-  <img src="assets/brand/header.svg" alt="GM168SEC — Goodix libfprint driver" width="100%">
+  <img src="assets/brand/header.svg" alt="Goodix GM168SEC (27c6:589a) Linux fingerprint driver for libfprint and fprintd" width="100%">
 </h1>
 
 <p><strong>English</strong> · <a href="README.ru.md">Русский</a></p>
 
-<p>Linux driver for the <strong>Goodix GM168SEC</strong> fingerprint reader (<code>27c6:589a</code>).<br>It works through <code>libfprint</code> and <code>fprintd</code>, using OpenSSL 3 and SIGFM.</p>
+<p>Linux fingerprint driver for the <strong>Goodix GM168SEC</strong> capacitive sensor (USB <code>27c6:589a</code>, Shenzhen Goodix Technology).<br>Works with <code>libfprint</code> and <code>fprintd</code> using OpenSSL 3, SIGFM matching, and automatic read-only in-memory PSK recovery — with isolated <code>.rpm</code>, <code>.deb</code>, and Arch packages.</p>
 
 <p><a href="https://github.com/mrcook1e-ai/goodix-gm168sec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mrcook1e-ai/goodix-gm168sec/ci.yml?style=flat-square&amp;label=CI" alt="CI status"></a> <a href="https://github.com/mrcook1e-ai/goodix-gm168sec/releases"><img src="https://img.shields.io/badge/Packages-RPM_%7C_DEB_%7C_Arch-050505?style=flat-square&amp;labelColor=2A2A2A" alt="RPM, DEB, and Arch packages"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--2.1--or--later-050505?style=flat-square&amp;labelColor=2A2A2A" alt="License: LGPL-2.1-or-later"></a></p>
 
 <p><a href="docs/README.md"><strong>Documentation</strong></a> · <a href="docs/BRANDING.md">Brand</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
 
-> This is an experimental project. The only confirmed device is `27c6:589a`
-> running `GFUSB_GM168SEC_APP_10036`. Keep password authentication enabled.
+> This is an experimental project. The only confirmed device is USB `27c6:589a`
+> running firmware `GFUSB_GM168SEC_APP_10036`. Keep password authentication
+> enabled.
+
+## Check your hardware (`lsusb`)
+
+Verify that your laptop has the Goodix `27c6:589a` sensor before installing:
+
+```bash
+lsusb | grep -i 27c6:589a
+```
+
+Expected USB ID: vendor `27c6` (Shenzhen Goodix Technology), product `589a`
+(GM168SEC). Other Goodix USB IDs (such as `27c6:581a`, `27c6:55b4`, or
+`27c6:550a`) are not handled by this driver.
 
 ## Install (`x86_64` / `amd64`)
 
-Prebuilt packages are published on the
-[Releases page](https://github.com/mrcook1e-ai/goodix-gm168sec/releases) for
-Fedora 45, Ubuntu 24.04, Debian 12/13, and Arch Linux:
+**[Download prebuilt packages from GitHub Releases](https://github.com/mrcook1e-ai/goodix-gm168sec/releases)**
+for Fedora 45 (`.rpm`), Ubuntu 24.04 / Debian 12 / Debian 13 (`.deb`), and Arch
+Linux (`.pkg.tar.zst` / `PKGBUILD`):
 
 ### Fedora 45 (`.rpm`)
 

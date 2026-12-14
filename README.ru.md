@@ -1,22 +1,36 @@
 <h1>
-  <img src="assets/brand/header.svg" alt="GM168SEC — драйвер Goodix для libfprint" width="100%">
+  <img src="assets/brand/header.svg" alt="Goodix GM168SEC (27c6:589a) — драйвер сканера отпечатков для Linux (libfprint, fprintd)" width="100%">
 </h1>
 
 <p><a href="README.md">English</a> · <strong>Русский</strong></p>
 
-<p>Драйвер для сканера отпечатков <strong>Goodix GM168SEC</strong> (<code>27c6:589a</code>) в Linux.<br>Работает через <code>libfprint</code> и <code>fprintd</code>, использует OpenSSL 3 и SIGFM.</p>
+<p>Драйвер сканера отпечатков <strong>Goodix GM168SEC</strong> (USB <code>27c6:589a</code>, Shenzhen Goodix Technology) для Linux.<br>Работает через <code>libfprint</code> и <code>fprintd</code> с OpenSSL 3, сопоставлением SIGFM и автоматическим восстановлением существующего PSK только в памяти — готовые изолированные пакеты <code>.rpm</code>, <code>.deb</code> и Arch.</p>
 
 <p><a href="https://github.com/mrcook1e-ai/goodix-gm168sec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mrcook1e-ai/goodix-gm168sec/ci.yml?style=flat-square&amp;label=CI" alt="Статус CI"></a> <a href="https://github.com/mrcook1e-ai/goodix-gm168sec/releases"><img src="https://img.shields.io/badge/Packages-RPM_%7C_DEB_%7C_Arch-050505?style=flat-square&amp;labelColor=2A2A2A" alt="Пакеты RPM, DEB и Arch"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-LGPL--2.1--or--later-050505?style=flat-square&amp;labelColor=2A2A2A" alt="Лицензия: LGPL-2.1-or-later"></a></p>
 
 <p><a href="docs/ru/README.md"><strong>Документация</strong></a> · <a href="docs/ru/BRANDING.md">Айдентика</a> · <a href="CONTRIBUTING.ru.md">Участие</a></p>
 
-> Проект экспериментальный. Подтверждён только сканер `27c6:589a` с прошивкой
-> `GFUSB_GM168SEC_APP_10036`. Не отключайте вход по паролю.
+> Проект экспериментальный. Подтверждён только сканер USB `27c6:589a` с
+> прошивкой `GFUSB_GM168SEC_APP_10036`. Не отключайте вход по паролю.
+
+## Проверка устройства (`lsusb`)
+
+Перед установкой убедитесь, что в системе установлен именно датчик Goodix
+`27c6:589a`:
+
+```bash
+lsusb | grep -i 27c6:589a
+```
+
+Ожидаемый USB ID: производитель `27c6` (Shenzhen Goodix Technology), продукт
+`589a` (GM168SEC). Другие идентификаторы Goodix (например, `27c6:581a`,
+`27c6:55b4` или `27c6:550a`) этим драйвером не поддерживаются.
 
 ## Установка (`x86_64` / `amd64`)
 
-Готовые пакеты для Fedora 45, Ubuntu 24.04, Debian 12/13 и Arch Linux публикуются
-на [странице релизов](https://github.com/mrcook1e-ai/goodix-gm168sec/releases):
+**[Скачать готовые пакеты в GitHub Releases](https://github.com/mrcook1e-ai/goodix-gm168sec/releases)**
+для Fedora 45 (`.rpm`), Ubuntu 24.04 / Debian 12 / Debian 13 (`.deb`) и Arch
+Linux (`.pkg.tar.zst` / `PKGBUILD`):
 
 ### Fedora 45 (`.rpm`)
 

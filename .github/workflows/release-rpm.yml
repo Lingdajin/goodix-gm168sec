@@ -499,6 +499,19 @@ jobs:
             dist/SHA256SUMS
           )
 
+          release_notes="$(printf '%s\n' \
+            'Experimental Linux `libfprint` / `fprintd` driver packages for the **Goodix GM168SEC** fingerprint reader (USB `27c6:589a`, confirmed firmware `GFUSB_GM168SEC_APP_10036`) with SIGFM matching and automatic read-only in-memory PSK recovery.' \
+            '' \
+            '### Quick install (`x86_64` / `amd64`)' \
+            '' \
+            '- **Fedora 45**: `sudo dnf install ./libfprint-goodix-gm168-*.fc45.x86_64.rpm`' \
+            '- **Ubuntu 24.04 / Debian 12 / Debian 13**: `sudo apt install ./libfprint-goodix-gm168_*_<distro>_amd64.deb`' \
+            '- **Arch Linux**: `sudo pacman -U ./libfprint-goodix-gm168-*-x86_64.pkg.tar.zst` (or `makepkg -si` using `PKGBUILD` + `goodix-gm168.install`)' \
+            '' \
+            'Verify downloads with `sha256sum -c SHA256SUMS`. Packages install privately under `/opt/libfprint-gm168` and do not replace system `libfprint`. Keep password authentication enabled.' \
+            '' \
+            '---')"
+
           if gh release view "$tag" >/dev/null 2>&1; then
             # Release already exists: keep it a prerelease and refresh assets.
             gh release edit "$tag" --prerelease --verify-tag
@@ -506,7 +519,8 @@ jobs:
           else
             # Tag is already pushed; --verify-tag guards against races.
             gh release create "$tag" "${assets[@]}" \
-              --title "$tag" \
+              --title "${tag} — Goodix GM168SEC (27c6:589a) Linux packages" \
+              --notes "$release_notes" \
               --prerelease \
               --generate-notes \
               --verify-tag

@@ -2,7 +2,7 @@
   <img src="../assets/brand/mark.svg" alt="" width="72">
 </p>
 
-<h1>Documentation Hub</h1>
+<h1>Goodix GM168SEC (27c6:589a) — Documentation Hub</h1>
 
 <p>
   <strong>English</strong> · <a href="ru/README.md">Русский</a><br>
@@ -37,8 +37,8 @@ recovery subsystem, and the project's clean-room engineering boundaries.
 
 ### Repository Root Guides & Policies
 
-- [`README.md`](../README.md) — Short English user guide: ready-made Fedora RPM installation, removal, current limits, and complete contributor credits.
-- [`README.ru.md`](../README.ru.md) — Русская версия краткого руководства: установка готового RPM, удаление, ограничения и полный список участников.
+- [`README.md`](../README.md) — Short English user guide: `lsusb` hardware check (`27c6:589a`), ready-made Fedora/Ubuntu/Debian/Arch package installation, removal, current limits, and complete contributor credits.
+- [`README.ru.md`](../README.ru.md) — Русская версия краткого руководства: проверка `lsusb` (`27c6:589a`), установка готовых пакетов для Fedora/Ubuntu/Debian/Arch, удаление, ограничения и полный список участников.
 - [`INSTALL.md`](../INSTALL.md) — Dependency matrix (OpenSSL 3, OpenCV 4, GLib, GUsb, doctest), isolated Meson build, local RPM/DEB/Arch package builds, optional udev rule, and private state setup.
 - [`CHANGELOG.md`](../CHANGELOG.md) — Unreleased overlay changes, SIGFM migration, PSK recovery additions, and known limitations.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — English guide: safe bug-report checklist, code contribution rules, and upstream readiness expectations.
