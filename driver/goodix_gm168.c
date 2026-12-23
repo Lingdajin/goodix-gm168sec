@@ -22,6 +22,7 @@
 #include "gm168_usb_errors.h"
 #include "gm168_log.h"
 #include "gm168_capture_policy.h"
+#include "gm168_image_ops.h"
 
 #include <math.h>
 #include <openssl/crypto.h>
@@ -856,47 +857,20 @@ gm168_percentile_stretch (const guint16 *src,
 static void
 gm168_resize_2x (const guint8 *src, guint8 *out)
 {
-    for (int y = 0; y < GM168_OUTPUT_H; y++) {
-        int y0 = y / GM168_IMAGE_SCALE;
-        int y1 = MIN (y0 + 1, GM168_FRAME_H - 1);
-        int fy = y % GM168_IMAGE_SCALE;
+    g_autofree gint32 *scratch =
+        g_new (gint32, gm168_resize_2x_bicubic_scratch_len (GM168_FRAME_W,
+                                                            GM168_FRAME_H));
 
-        for (int x = 0; x < GM168_OUTPUT_W; x++) {
-            int x0 = x / GM168_IMAGE_SCALE;
-            int x1 = MIN (x0 + 1, GM168_FRAME_W - 1);
-            int fx = x % GM168_IMAGE_SCALE;
-            guint value =
-                src[y0 * GM168_FRAME_W + x0] *
-                    (GM168_IMAGE_SCALE - fx) * (GM168_IMAGE_SCALE - fy) +
-                src[y0 * GM168_FRAME_W + x1] *
-                    fx * (GM168_IMAGE_SCALE - fy) +
-                src[y1 * GM168_FRAME_W + x0] *
-                    (GM168_IMAGE_SCALE - fx) * fy +
-                src[y1 * GM168_FRAME_W + x1] * fx * fy;
-
-            out[y * GM168_OUTPUT_W + x] =
-                (guint8) ((value + 2) / 4);
-        }
-    }
+    gm168_resize_2x_bicubic (src, GM168_FRAME_W, GM168_FRAME_H, out, scratch);
 }
 
-/* Stage 0a — FPN correction: subtract bg, recenter at 0x800 to stay in u16.
- * Without this the 3x3 binomial cannot kill column FPN and the envelope
- * downstream amplifies the noise. Pass-through (memcpy) when bg is NULL. */
+/* Stage 0a — FPN correction: subtract bg, recenter at 0x1000 in [0, 0x1FFF] so
+ * strong wet/high-pressure touches (bg - raw > 2048) never clip to 0.
+ * Pass-through (memcpy) when bg is NULL. */
 static void
 gm168_bg_subtract (const guint16 *raw, const guint16 *bg, guint16 *out)
 {
-    const int N = GM168_FRAME_PIXELS;
-    if (!bg) {
-        memcpy (out, raw, sizeof (guint16) * N);
-        return;
-    }
-    for (int i = 0; i < N; i++) {
-        gint32 d = (gint32) raw[i] - (gint32) bg[i] + 0x800;
-        if (d < 0)      d = 0;
-        if (d > 0xFFF)  d = 0xFFF;
-        out[i] = (guint16) d;
-    }
+    gm168_bg_subtract_u16 (raw, bg, out, GM168_FRAME_PIXELS);
 }
 
 /* Stage 0b — 3x3 median, in-place on the bg-subtracted signal.
@@ -1424,14 +1398,10 @@ gm168_dump_write_meta (const Gm168DumpCtx *ctx,
  *  raw,bg -> [bg-sub + median] -> src
  *  src    -> [wallis (opt-in)] -> src        (GM168_USE_WALLIS=1 to enable)
  *  src    -> [binomial 3x3]    -> smoothed
- *  smoothed -> [HENV, VENV]    -> low_h/high_h, low_v/high_v
- *           -> [combine]       -> low_v/high_v (overall)
- *           -> [morph X5]      -> low_h/high_h (final A/C)
- *  smoothed,A,C -> [stretch]   -> out (u8)
+ *  smoothed -> [isotropic 2D Gaussian norm] -> out (u8, default)
+ *           or [HENV/VENV + morph X5 + stretch] -> out (GM168_PREPROC=legacy)
  *
- * Each Wbdi-correspondence is documented on the helper. To skip a stage for
- * an A/B test, comment its call here — buffer aliasing is set up so that
- * skipping any stage still leaves the pipeline well-formed. */
+ * Each Wbdi-correspondence is documented on the helper. */
 static void
 gm168_envelope_stretch (const guint16 *raw,
                         const guint16 *bg,
@@ -1480,19 +1450,14 @@ gm168_envelope_stretch (const guint16 *raw,
     if (use_wallis)
         gm168_smooth_wallis (src);
 
+    const gchar *preproc_env = g_getenv ("GM168_PREPROC");
+    gboolean use_legacy_env =
+        (preproc_env != NULL && g_ascii_strcasecmp (preproc_env, "legacy") == 0);
+
     guint16 *smoothed = g_new (guint16, N);
-    guint16 *low_h    = g_new (guint16, N);
-    guint16 *high_h   = g_new (guint16, N);
-    guint16 *low_v    = g_new (guint16, N);
-    guint16 *high_v   = g_new (guint16, N);
-
     gm168_binomial3x3 (src, smoothed);
-    gm168_envelope_h  (smoothed, low_h, high_h);
-    gm168_envelope_v  (smoothed, low_v, high_v);
-    gm168_envelope_combine (low_h, high_h, low_v, high_v);
-    gm168_morph_close_x5 (low_v, high_v, low_h, high_h);
 
-    /* Finger mask — gated by GM168_FINGER_MASK env, NULL = legacy path */
+    /* Finger mask — gated by GM168_FINGER_MASK env, NULL = default path */
     guint8 *fmask = NULL;
     if (g_getenv ("GM168_FINGER_MASK")) {
         fmask = g_new0 (guint8, N);
@@ -1502,7 +1467,6 @@ gm168_envelope_stretch (const guint16 *raw,
     if (dump_ctx) {
         const gchar *thresh_env = g_getenv ("GM168_MASK_THRESH");
         const gchar *weak_env = g_getenv ("GM168_WEAK_GAP");
-        guint16 *gap = g_new (guint16, N);
 
         dump_ctx->used_cal = FALSE;
         dump_ctx->use_wallis = use_wallis;
@@ -1521,17 +1485,6 @@ gm168_envelope_stretch (const guint16 *raw,
                             "after bg_subtract + median3x3, min-max scaled to 8-bit",
                             GM168_FRAME_W, GM168_FRAME_H, src, &dump_ctx->bgsub);
 
-        for (int i = 0; i < N; i++) {
-            gint32 d = (gint32) high_h[i] - (gint32) low_h[i];
-            if (d < 0) d = 0;
-            if (d > 0xFFFF) d = 0xFFFF;
-            gap[i] = (guint16) d;
-        }
-        gm168_dump_pgm_u16 (dump_ctx->dir, dump_ctx->prefix, "envgap",
-                            "envelope high-low gap after morph_close_x5, min-max scaled to 8-bit",
-                            GM168_FRAME_W, GM168_FRAME_H, gap, &dump_ctx->envgap);
-        g_free (gap);
-
         if (fmask) {
             int active_px = 0;
             for (int i = 0; i < N; i++) {
@@ -1545,14 +1498,50 @@ gm168_envelope_stretch (const guint16 *raw,
         }
     }
 
-    gm168_local_stretch  (smoothed, low_h, high_h, fmask, out);
+    if (use_legacy_env) {
+        guint16 *low_h  = g_new (guint16, N);
+        guint16 *high_h = g_new (guint16, N);
+        guint16 *low_v  = g_new (guint16, N);
+        guint16 *high_v = g_new (guint16, N);
+
+        gm168_envelope_h  (smoothed, low_h, high_h);
+        gm168_envelope_v  (smoothed, low_v, high_v);
+        gm168_envelope_combine (low_h, high_h, low_v, high_v);
+        gm168_morph_close_x5 (low_v, high_v, low_h, high_h);
+
+        if (dump_ctx) {
+            guint16 *gap = g_new (guint16, N);
+            for (int i = 0; i < N; i++) {
+                gint32 d = (gint32) high_h[i] - (gint32) low_h[i];
+                if (d < 0) d = 0;
+                if (d > 0xFFFF) d = 0xFFFF;
+                gap[i] = (guint16) d;
+            }
+            gm168_dump_pgm_u16 (dump_ctx->dir, dump_ctx->prefix, "envgap",
+                                "envelope high-low gap after morph_close_x5, min-max scaled to 8-bit",
+                                GM168_FRAME_W, GM168_FRAME_H, gap, &dump_ctx->envgap);
+            g_free (gap);
+        }
+
+        gm168_local_stretch (smoothed, low_h, high_h, fmask, out);
+
+        g_free (low_h);
+        g_free (high_h);
+        g_free (low_v);
+        g_free (high_v);
+    } else {
+        g_autofree double *iso_scratch =
+            g_new (double,
+                   gm168_iso_gaussian_normalize_scratch_len (GM168_FRAME_W,
+                                                             GM168_FRAME_H));
+
+        gm168_iso_gaussian_normalize (smoothed, fmask, out,
+                                      GM168_FRAME_W, GM168_FRAME_H,
+                                      iso_scratch);
+    }
 
     g_free (src);
     g_free (smoothed);
-    g_free (low_h);
-    g_free (high_h);
-    g_free (low_v);
-    g_free (high_v);
     g_clear_pointer (&fmask, g_free);
 }
 
@@ -3849,9 +3838,9 @@ capture_completed (FpiSsm *ssm, FpDevice *dev, GError *error)
          * quality and rank to zero so weak noise is dropped/retried cleanly. */
         gfloat rank = gm168_effective_rank (q, r);
 
-        /* NBIS cannot form a useful direction map from the native 80x64
-         * frame. Use an internal twofold bilinear enlargement; libfprint
-         * may be built without pixman, making fpi_image_resize a no-op. */
+        /* Native 80x64 is too small for feature detectors. Use pixel-centered
+         * 2x Catmull-Rom bicubic enlargement (160x128); libfprint may be
+         * built without pixman, making fpi_image_resize a no-op. */
         FpImage *fp_img = fp_image_new (GM168_OUTPUT_W, GM168_OUTPUT_H);
         gm168_resize_2x (base_img->data, fp_img->data);
         g_object_unref (base_img);

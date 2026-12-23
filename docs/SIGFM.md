@@ -1,6 +1,6 @@
 # SIGFM Matching Subsystem (`FPI_PRINT_SIGFM`)
 
-The `goodix_gm168` overlay replaces `libfprint`'s default NBIS (`MINDTCT` / `Bozorth3`) minutiae pipeline with **SIGFM** (Scale-Invariant Geometric Feature Matching) using OpenCV 4 SIFT descriptors and RANSAC affine verification.
+The `goodix_gm168` overlay replaces `libfprint`'s default NBIS (`MINDTCT` / `Bozorth3`) minutiae pipeline with **SIGFM** (Scale-Invariant Geometric Feature Matching) using OpenCV SIFT keypoints, RootSIFT (Hellinger) descriptor matching, and deterministic pose-consistent 4-DoF similarity verification.
 
 > **Where Core SIGFM Code Lives**
 >
@@ -19,12 +19,13 @@ The Goodix GM168SEC sensor has a physical capacitive area of roughly `4.0 × 3.2
 flowchart LR
     IMG["160x128 8-bit Grayscale<br/>(normalized: flips/invert applied)"] --> SIFT["cv::SIFT::create<br/>(ct=0.02, et=20.0, sigma=1.6)"]
     SIFT --> INFO["SigfmImgInfo<br/>keypoints + CV_32F 128-D descriptors"]
-    INFO --> KNN["cv::BFMatcher(NORM_L2)<br/>knnMatch(probe, enrolled, k=2)"]
-    KNN --> LOWE["Lowe Ratio Filter<br/>d0 < 0.80 * d1 (min 3 matches)"]
-    LOWE --> RECIP["Reciprocal 1-NN Gate<br/>enrolled → probe must return the same pair"]
-    RECIP --> RANSAC["cv::estimateAffinePartial2D(RANSAC)<br/>reproj=4.0px, maxIters=2000, conf=0.99"]
-    RANSAC --> GUARDS["Degenerate Model Guards<br/>0.80 <= scale <= 1.25 (inclusive)<br/>inliers / good_matches >= 0.30"]
-    GUARDS --> SCORE["Return inliers (>= 7 = match)"]
+    INFO --> ROOT["RootSIFT (Hellinger)<br/>L1 -> sqrt -> L2 norm"]
+    ROOT --> KNN["cv::BFMatcher(NORM_L2)<br/>bidirectional knnMatch (k <= 6)"]
+    KNN --> LOWE["Spatially-Distinct Sym Ratio<br/>2nd NN > 2.5px, sqrt(rf*rb) < 0.80"]
+    LOWE --> RECIP["Reciprocal Mutual-NN Gate<br/>(<= 2.5px sibling tolerance)"]
+    RECIP --> SIM["Deterministic 4-DoF Similarity<br/>1-pt & 2-pt pose + Procrustes LS<br/>reproj<=3.5px, |dAngle|<=20°, scaleRatio<=1.55x"]
+    SIM --> GUARDS["Physical Dedup & Guards<br/>3.5px spatial dedup, 0.80 <= scale <= 1.25<br/>unique_inliers / unique_cands >= 0.30"]
+    GUARDS --> SCORE["Return unique inliers (>= 7 = match)"]
 ```
 
 ### Algorithm Parameters (`libfprint/sigfm/sigfm.cpp`)
@@ -36,16 +37,18 @@ flowchart LR
 | SIFT contrast threshold | `kSiftContrastThreshold` | `0.02` | Doubled sensitivity vs OpenCV default (`0.04`) for low-contrast capacitive ridges |
 | SIFT edge threshold | `kSiftEdgeThreshold` | `20.0` | Retains ridge-adjacent edge features rejected by default `10.0` |
 | SIFT Gaussian sigma | `kSiftSigma` | `1.6` | Base smoothing scale |
-| Lowe ratio test | `kLoweRatio` | `0.80` | Keeps distinctive `k=2` nearest-neighbor pairs |
-| Reciprocal gate | reverse `knnMatch(..., k=1)` | required | A forward pair survives only when the enrolled descriptor's nearest probe descriptor is the original query; removes many-to-one ambiguity without relaxing Lowe's ratio |
-| Minimum ratio pairs | `kMinGoodMatches` | `3` | Minimum reciprocal correspondences required before calling `estimateAffinePartial2D` |
-| RANSAC reprojection | `kRansacReprojThreshold` | `4.0 px` | Geometric tolerance in `160x128` pixel coordinates |
-| RANSAC iterations / confidence | `kRansacMaxIters` / `kRansacConfidence` | `2000` / `0.99` | Bounded 4-DoF partial-affine solver |
-| Scale sanity window | `kMinScale` .. `kMaxScale` | `0.80 .. 1.25` | Rejects collapsed/exploded affine fits (`scale = hypot(a00, a01)`); both boundaries are inclusive |
-| Minimum inlier fraction | `kMinInlierRatio` | `0.30` | Requires `>= 30%` of reciprocal pairs to agree with the RANSAC model |
-| Experimental translation consensus | `SIGFM_MATCH_FLAG_TRANSLATION_CONSENSUS` | **off** | Optional post-RANSAC cluster gate for offline A/B tests only; not used by `sigfm_match_score()` or the GM168 driver |
+| RootSIFT transform | `to_rootsift()` | Hellinger | Converts non-negative SIFT histograms via L1 norm → `sqrt` → L2 norm in memory while keeping `SGFM` v1 stored templates binary-compatible |
+| Symmetric Lowe ratio | `kSymLoweRatio` / `kDistinctSpatialRadiusPx` | `0.80` / `2.5 px` | Evaluates `sqrt(rf * rb) < 0.80` against the nearest spatially distinct competitor (`> 2.5 px` away across `k <= 6` neighbors) so multi-orientation ridge siblings do not self-cancel (`kLoweRatio = 0.80` retained for `FORWARD_ONLY`) |
+| Reciprocal gate | bidirectional `knnMatch` | `<= 2.5 px` | Reverse nearest match must return query `q` (or a co-located SIFT sibling within `2.5 px`); removes many-to-one collapses across distinct points |
+| Minimum ratio pairs | `kMinGoodMatches` | `3` | Minimum physically distinct reciprocal correspondences required before geometric fitting |
+| Similarity solver | 1-pt & 2-pt pose + Procrustes LS | `reproj <= 3.5 px` | Deterministic 1-point SIFT pose + exact 2-point (`baseline >= 6.0 px`) hypothesis search with 2-step closed-form Procrustes 4-DoF refinement; eliminates RANSAC RNG non-determinism |
+| Pose & scale consistency | `kMaxAngleErrorDeg` / `kMaxScaleRatioErr` | `20.0°` / `1.55x` | Each inlier's SIFT orientation difference must agree with model rotation within `±20°` and relative octave scale within `[1/1.55, 1.55]` |
+| Physical inlier dedup | `kInlierDedupRadiusPx` | `3.5 px` | Enforces at most one counted inlier per `3.5 px` radius on both probe and template so multi-octave/multi-orientation clusters at one ridge feature cannot inflate scores |
+| Scale sanity window | `kMinScale` .. `kMaxScale` | `0.80 .. 1.25` | Rejects collapsed/exploded similarity fits (`scale = hypot(ca, sa)`); both boundaries are inclusive |
+| Minimum inlier fraction | `kMinInlierRatio` | `0.30` | Requires `>= 30%` of physically distinct reciprocal pairs (`unique_cands`) to agree with the refined 4-DoF model |
+| Experimental translation consensus | `SIGFM_MATCH_FLAG_TRANSLATION_CONSENSUS` | **off** | Optional post-fit cluster gate (`4.0 px`) for offline A/B tests only; not used by `sigfm_match_score()` or the GM168 driver |
 
-Unlike earlier SIGFM implementations that ran an $O(M^4)$ pairwise length/angle consistency loop, this implementation uses reciprocal nearest neighbours followed by OpenCV's `cv::estimateAffinePartial2D` with explicit `scale` and `inlier_ratio` guards to reject degenerate point-collapse matches cleanly.
+Unlike earlier SIGFM implementations that ran an $O(M^4)$ loop or unguided random 2-point `cv::estimateAffinePartial2D` RANSAC (ignoring SIFT keypoint angle/scale and suffering multi-orientation ridge sibling self-cancellation), this implementation combines RootSIFT, spatially-distinct mutual nearest neighbours, deterministic orientation/scale-consistent 4-DoF Procrustes verification, and `3.5 px` physical deduplication (verified offline in `sigfm-tests`; live multi-angle/multi-device FAR/FRR remains unvalidated).
 
 The score is **directional**: the forward Lowe-ratio test runs probe → enrolled, and the reciprocal gate is evaluated enrolled → probe, so `sigfm_match_score(a, b)` is not guaranteed to equal `sigfm_match_score(b, a)`. Production matching always scores the freshly captured probe frame against the enrolled template in that order; the driver never transposes the arguments. Matching remains a 4-DoF similarity model (translation, rotation, uniform scale): a full 6-DoF affine matcher was deliberately not enabled without genuine/impostor validation.
 
@@ -93,7 +96,7 @@ When `driver/goodix_gm168.c` captures a usable frame (`quality > 0.0f`):
 |---|---|---:|---|
 | Matching algorithm | `img_class->algorithm` | `FPI_PRINT_SIGFM` | Routes extraction, serialization, and matching through SIGFM |
 | Enrollment stages | `GM168_NR_ENROLL_STAGES` | `20` | Provides spatial coverage across the small `4 × 3.2 mm` sensor pad |
-| Match threshold | `GM168_SIGFM_THRESHOLD` (`$GM168_SIGFM_THRESHOLD`, `4..1000`) | `7` (provisional) | Minimum RANSAC inliers against any enrolled stage in `FpPrint`; the env override exists for A/B testing and rollback |
+| Match threshold | `GM168_SIGFM_THRESHOLD` (`$GM168_SIGFM_THRESHOLD`, `4..1000`) | `7` (provisional) | Minimum geometrically verified unique inliers against any enrolled stage in `FpPrint`; the env override exists for A/B testing and rollback |
 | Enroll anti-dup threshold | `GM168_SIGFM_DUP_THRESHOLD` (`$GM168_DUP_THRESH`, `0..1000`) | `25` (provisional) | Rejects stages scoring `>= 25` against existing stages with `FP_DEVICE_RETRY_GENERAL` ("Duplicate finger placement, please shift finger"); raised from `15` after live single-device enrollment log analysis showed `15` rejected overlapping natural placements; stops rejecting after `SIGFM_MAX_CONSECUTIVE_DUP_REJECTS = 6` consecutive duplicates so enrollment cannot stall |
 | Verify auto-retry count | `GM168_SIGFM_VERIFY_RETRIES` (`$GM168_VERIFY_RETRIES`, `0..5`) | `2` | On `IDENTIFY` no-match, emits `FP_DEVICE_RETRY_GENERAL` up to `2` times (allowing up to `3` touches per verification attempt) before reporting final no-match; resets on match, cancel, close, or fatal error |
 | Minimum keypoints | `GM168_SIGFM_MIN_KEYPOINTS` (`$GM168_SIGFM_MIN_KEYPOINTS`, `0..1000`) | `30` | Rejects feature-poor frames with `FP_DEVICE_RETRY_CENTER_FINGER`; `0` disables this gate |

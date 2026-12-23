@@ -93,17 +93,19 @@ One decrypted frame is `10564` bytes:
 
 Unpacking and transposition produce an `80x64` (`5120`-pixel) logical frame.
 Because the native sensor area is very small, the driver performs an internal
-2x bilinear enlargement (`GM168_IMAGE_SCALE = 2`) to **`160x128`** before
-passing the `FpImage` to libfprint.
+pixel-centered 2x Catmull-Rom bicubic enlargement (`GM168_IMAGE_SCALE = 2`) to
+**`160x128`** before passing the `FpImage` to libfprint.
 
 ## Dynamic background fallback and optional calibration
 
 - **Dynamic background fallback (default)**: when no calibration files are
   present, the driver averages 5 dark frames captured at initialization,
-  subtracts the per-pixel dark reference (`raw - bg + 0x800`), applies a 3x3
-  median filter, runs horizontal/vertical 11-pixel envelope estimation + 5-point
-  X morphological close + local contrast normalization, and outputs an inverted
-  8-bit grayscale image (`FPI_IMAGE_COLORS_INVERTED`).
+  subtracts the per-pixel dark reference (`raw - bg + 0x1000` clamped to
+  `[0, 0x1FFF]`), applies a 3x3 median filter and 3x3 binomial blur, runs
+  isotropic 2D Gaussian local ridge normalization with soft noise damping
+  (`GM168_PREPROC=legacy` retains the historical H/V 11-pixel envelope path for
+  A/B rollback), and outputs an inverted 8-bit grayscale image
+  (`FPI_IMAGE_COLORS_INVERTED`).
 - **Optional per-device calibration**: if matching `calib_windows.dat` (140464
   bytes) and `cal_scale.bin` (10240 bytes) are placed in the private state
   directory, the driver validates dimensions, 12-bit ranges, nonzero divisors,
@@ -117,12 +119,13 @@ passing the `FpImage` to libfprint.
 
 ## Matching (`FPI_PRINT_SIGFM`)
 
-The driver selects `FPI_PRINT_SIGFM` (OpenCV SIFT keypoints + Lowe ratio test +
-RANSAC 2D partial-affine verification) instead of NBIS:
+The driver selects `FPI_PRINT_SIGFM` (OpenCV SIFT keypoints + RootSIFT
+spatially-distinct mutual-NN ratio filtering + deterministic orientation/scale-
+consistent 4-DoF similarity verification) instead of NBIS:
 
 - enrollment stages: `20` (`GM168_NR_ENROLL_STAGES`)
-- match threshold (RANSAC inliers): `7` (`GM168_SIGFM_THRESHOLD`, provisional;
-  `$GM168_SIGFM_THRESHOLD` override `4..1000` for A/B and rollback)
+- match threshold (verified unique inliers): `7` (`GM168_SIGFM_THRESHOLD`,
+  provisional; `$GM168_SIGFM_THRESHOLD` override `4..1000` for A/B and rollback)
 - enrollment anti-duplicate threshold: `25` (`GM168_SIGFM_DUP_THRESHOLD`,
   provisional retune from `15`, `$GM168_DUP_THRESH` `0..1000`, max `6`
   consecutive duplicate rejections before safety fallback)

@@ -29,11 +29,11 @@ flowchart LR
 
     INIT_OR_CAP -->|"capture_completed()"| BRANCH{"cal1 && cal2<br/>loaded?"}
     BRANCH -->|"Optional calibration"| CAL2["gm168_cal2_stage() -> optional median/wallis<br/>-> gm168_percentile_stretch() (2..98%)<br/>flag: FPI_IMAGE_PARTIAL"]
-    BRANCH -->|"Default dynamic BG"| FALLBACK["gm168_bg_subtract(raw - bg + 0x800)<br/>-> gm168_median3x3() -> gm168_binomial3x3()<br/>-> H/V 11px envelope + X5 morph close<br/>-> gm168_local_stretch() + invert<br/>flag: FPI_IMAGE_COLORS_INVERTED"]
+    BRANCH -->|"Default dynamic BG"| FALLBACK["gm168_bg_subtract(raw - bg + 0x1000)<br/>-> gm168_median3x3() -> gm168_binomial3x3()<br/>-> gm168_iso_gaussian_normalize() + invert<br/>(or GM168_PREPROC=legacy envelope)<br/>flag: FPI_IMAGE_COLORS_INVERTED"]
 
     CAL2 --> QMET["gm168_quality_metric()<br/>Central 48x48 std-dev & 30% sat gate"]
     FALLBACK --> QMET
-    QMET --> SCALE["gm168_resize_2x()<br/>Bilinear 80x64 -> 160x128 (ppmm=39.37)"]
+    QMET --> SCALE["gm168_resize_2x()<br/>Centered Catmull-Rom bicubic 80x64 -> 160x128 (ppmm=39.37)"]
     SCALE --> QGATE["Quality Gate + Dual Capture<br/>(<=6 attempts / 600ms, 2 frames/touch)"]
     QGATE -->|"best quality > 0"| LIBFPRINT["gm168_submit_capture() before REARM<br/>(overlapped with REARM / wait_lift)"]
     QGATE -->|"both frames quality == 0"| DROP["Discard FpImage & run REARM<br/>(no retry; resume polling)"]
@@ -87,22 +87,18 @@ Disk persistence in `gm168_save_fdt_thresholds()` is gated on a non-empty `$GOOD
 
 ## Preprocessing Paths
 
-`gm168_envelope_stretch()` (`driver/goodix_gm168.c`) implements two mutually exclusive paths, followed by `2x` bilinear scaling:
+`gm168_envelope_stretch()` (`driver/goodix_gm168.c` + `driver/gm168_image_ops.h`) implements two mutually exclusive paths, followed by pixel-centered `2x` Catmull-Rom bicubic scaling:
 
 ### Path A: Dynamic Background Fallback (Default, No Files Required)
 
-1. **Background subtraction (`gm168_bg_subtract`)**: `out[i] = clamp(raw[i] - bg[i] + 0x800, 0, 0xFFF)` (pass-through if `bg == NULL`).
+1. **Lossless background subtraction (`gm168_bg_subtract` / `gm168_bg_subtract_u16`)**: `out[i] = clamp(raw[i] - bg[i] + 0x1000, 0, 0x1FFF)` (pass-through if `bg == NULL`). Recentering at `0x1000` (`4096`) prevents strong wet/high-pressure touches (`bg - raw > 2048`) from clipping flat to `0`.
 2. **3×3 median filter (`gm168_median3x3`)**: suppresses hot/flicker pixel outliers while preserving ridge edges.
-3. *(Opt-in only, default OFF)* **Wallis local-mean smoother (`gm168_smooth_wallis`, `GM168_USE_WALLIS=1`)**: computes `clamp(input - 11×11 local mean + 3000, 0, 65535)`. The upper clamp prevents wraparound when optional CAL2 output uses the full 16-bit range. **Keep disabled**: removing low-frequency variation degrades downstream envelope contrast and causes matching regressions.
+3. *(Opt-in only, default OFF)* **Wallis local-mean smoother (`gm168_smooth_wallis`, `GM168_USE_WALLIS=1`)**: computes `clamp(input - 11×11 local mean + 3000, 0, 65535)`. **Keep disabled** in normal use.
 4. **3×3 binomial blur (`gm168_binomial3x3`)**: `(1,2,1; 2,4,2; 1,2,1) / 16` with half-up rounding (`(s + 8) >> 4`).
-5. **Horizontal & Vertical 11-pixel envelopes (`gm168_envelope_h`, `gm168_envelope_v`, `gm168_envelope_combine`)**: sliding min/max over `GM168_ENV_WIN = 11` pixels (edge-replicated), combined as `low = min(low_h, low_v)` and `high = max(high_h, high_v)`.
-6. **5-point X morphological close (`gm168_morph_close_x5`)**: erodes `high` (min over center + 4 diagonals) and dilates `low` (max over center + 4 diagonals).
-7. *(Legacy/opt-in, default OFF)* **Finger-presence mask (`gm168_finger_mask`, `GM168_FINGER_MASK=1`, `GM168_MASK_THRESH=200`)**: `7x7` mean `|raw - bg|` mask; largely unnecessary with SIGFM and barely masks at typical contrast.
-8. **Local contrast stretch & inversion (`gm168_local_stretch`)**:
-   ```text
-   denom = high[i] - low[i]
-   out[i] = (denom <= weak_gap) ? 0x80 : 0xFF - clamp((signal[i] - low[i]) * 255 / denom, 0, 255)
-   ```
+5. **Isotropic 2D Gaussian local ridge normalization & inversion (`gm168_iso_gaussian_normalize`, default)**:
+   - Estimates the rotationally isotropic local mean ($\sigma_{\text{mean}} = 3.8\text{ px}$, radius `12`) and local RMS ridge energy ($\sigma_{\text{var}} = 4.2\text{ px}$, radius `13`) via separable mirror-reflected 2D Gaussian passes.
+   - Applies a Wiener noise-damping floor ($\varepsilon = 28.0$ in 12-bit ADC counts) and soft rational S-curve ($s = z / \sqrt{1 + 0.32 z^2}$, gain `96.0`) before inverting to `FPI_IMAGE_COLORS_INVERTED` polarity (`0xFF - v`). Unlike axis-aligned `11×1` / `1×11` envelopes, the response is invariant across arbitrary `0..360°` finger orientations and keeps empty-glass thermal noise damped near `0x80` (`tile std-dev < 25`) without hard mask boundary cliffs (verified offline in `goodix-gm168-frame-layout`; live multi-device A/B validation remains pending).
+6. *(Opt-in rollback / legacy A/B, `GM168_PREPROC=legacy`)* **Axis-aligned H/V 11-pixel envelopes + X5 morph close + `gm168_local_stretch`** (plus optional `GM168_FINGER_MASK=1`, `GM168_MASK_THRESH=200`, `GM168_WEAK_GAP`): retained behind `GM168_PREPROC=legacy` for controlled A/B rollback.
    Output `FpImage` is tagged `FPI_IMAGE_COLORS_INVERTED`; `libfprint` core inverts colors (`0xFF - v`) prior to SIGFM extraction so ridges appear dark on light.
 
 ### Path B: Optional Per-Device Windows Calibration
@@ -119,9 +115,9 @@ corrected[i] = clamp(round((cal1[i] - raw[i]) * 8192 / cal2[i]), 0, 0xFFFF)
 ```
 followed by optional `GM168_USE_MEDIAN` / `GM168_USE_WALLIS` and `gm168_percentile_stretch()` (2nd–98th percentile stretch, `0x80` if flat), tagging the resulting `FpImage` with `FPI_IMAGE_PARTIAL`.
 
-## `2x` Bilinear Upscale (`160x128`)
+## Pixel-Centered `2x` Catmull-Rom Bicubic Upscale (`160x128`)
 
-Because the native `80x64` grid is too small for feature detectors, `gm168_resize_2x()` enlarges the `80x64` processed image (`GM168_IMAGE_SCALE = 2`) to **`160x128`** (`GM168_OUTPUT_W` × `GM168_OUTPUT_H`) with `fp_img->ppmm = 19.685f * 2.0f` (`39.37` px/mm). Doing this inside the driver ensures consistent output even if `libfprint` was built without `pixman` (where `fpi_image_resize()` is a no-op).
+Because the native `80x64` grid is too small for feature detectors, `gm168_resize_2x()` (`gm168_resize_2x_bicubic()` in `driver/gm168_image_ops.h`) enlarges the `80x64` processed image (`GM168_IMAGE_SCALE = 2`) to **`160x128`** (`GM168_OUTPUT_W` × `GM168_OUTPUT_H`) using separable pixel-centered Catmull-Rom (`[-3, 29, 111, -9] / 128`) fixed-point interpolation with `fp_img->ppmm = 19.685f * 2.0f` (`39.37` px/mm). Doing this inside the driver preserves ridge sharpness, removes the half-pixel top-left grid shift of uncentered bilinear scaling, and ensures consistent output even if `libfprint` was built without `pixman` (where `fpi_image_resize()` is a no-op).
 
 ## Quality Gate and Dual Capture
 

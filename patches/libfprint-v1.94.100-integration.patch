@@ -2032,10 +2032,10 @@ index 0000000..cae5ea7
 +endif
 diff --git a/libfprint/sigfm/sigfm.cpp b/libfprint/sigfm/sigfm.cpp
 new file mode 100644
-index 0000000..c9312c4
+index 0000000..b1299e9
 --- /dev/null
 +++ b/libfprint/sigfm/sigfm.cpp
-@@ -0,0 +1,577 @@
+@@ -0,0 +1,1122 @@
 +// SIGFM algorithm for libfprint
 +//
 +// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
@@ -2086,17 +2086,31 @@ index 0000000..c9312c4
 +constexpr double kSiftEdgeThreshold = 20.0;
 +constexpr double kSiftSigma = 1.6;
 +
-+// Matching & RANSAC verification parameters. The 0.30 inlier ratio is a
-+// provisional GM168 retune; synthetic tests do not establish live FAR/FRR.
-+constexpr double kLoweRatio = 0.80;
++// Matching & geometric verification parameters. These are provisional GM168
++// tunings verified offline on synthetic transforms; live population FAR/FRR
++// remains unmeasured.
++constexpr double kLoweRatio = 0.80;              // Legacy FORWARD_ONLY ablation
++constexpr double kSymLoweRatio = 0.80;           // Symmetric sqrt(rf * rb) gate
++constexpr int kMaxKnnNeighbors = 6;              // Skip coincident SIFT siblings
++constexpr double kDistinctSpatialRadiusPx = 2.5; // Min separation for Lowe 2nd NN
++constexpr double kInlierDedupRadiusPx = 3.5;     // Multi-scale/multi-ori physical dedup
++constexpr double kSiblingCollapseRadiusPx =      // <= 0.5 * kInlierDedupRadiusPx so
++    0.5 * kInlierDedupRadiusPx;                  // best_inliers.size() <= unique_good_count
++constexpr double kMinPairBaselinePx = 6.0;       // Well-conditioned 2-pt similarity basis
++constexpr std::size_t kMaxPairSearchCands = 140; // Cap O(M^2) pair search
++constexpr double kMaxAngleErrorDeg = 20.0;       // Keypoint SIFT orientation consistency
++constexpr double kMaxScaleRatioErr = 1.55;       // Keypoint octave-size consistency
 +constexpr std::size_t kMinGoodMatches = 3;
-+constexpr double kRansacReprojThreshold = 4.0;
++constexpr double kRansacReprojThreshold = 4.0;   // Legacy FORWARD_ONLY RANSAC threshold
++constexpr double kSimilarityReprojPx = 3.5;      // Refined 4-DoF similarity threshold
 +constexpr std::size_t kRansacMaxIters = 2000;
 +constexpr double kRansacConfidence = 0.99;
 +constexpr double kMinScale = 0.80;
 +constexpr double kMaxScale = 1.25;
++constexpr double kScaleBoundaryEps = 1e-5;
 +constexpr double kMinInlierRatio = 0.30;
 +constexpr double kTranslationConsensusRadius = 4.0;
++constexpr double kPi = 3.14159265358979323846;
 +
 +// Capture quality gate: 8x8 non-overlapping tiles, ignoring a 2 px border.
 +constexpr int kCoverageTileSize = 8;
@@ -2163,6 +2177,245 @@ index 0000000..c9312c4
 +    return std::isfinite(kp.pt.x) && std::isfinite(kp.pt.y) &&
 +           std::isfinite(kp.size) && std::isfinite(kp.angle) &&
 +           std::isfinite(kp.response);
++}
++
++inline double angle_diff_deg(double a, double b) noexcept
++{
++    double d = std::fmod(a - b + 540.0, 360.0);
++    if (d < 0.0) {
++        d += 360.0;
++    }
++    return d - 180.0;
++}
++
++// Convert non-negative SIFT descriptors into L2-normalized RootSIFT (Hellinger
++// kernel) vectors on a temporary copy so SGFM v1 templates stay 100% binary-
++// compatible. Zero rows or synthetic negative rows pass through untouched.
++cv::Mat to_rootsift(const cv::Mat &desc)
++{
++    cv::Mat out = desc.clone();
++    for (int r = 0; r < out.rows; ++r) {
++        float *row = out.ptr<float>(r);
++        double l1 = 0.0;
++        bool has_neg = false;
++        for (int c = 0; c < out.cols; ++c) {
++            if (row[c] < 0.0F) {
++                has_neg = true;
++                break;
++            }
++            l1 += static_cast<double>(row[c]);
++        }
++        if (has_neg || l1 <= 1e-12) {
++            continue;
++        }
++
++        double l2 = 0.0;
++        for (int c = 0; c < out.cols; ++c) {
++            const double val = std::sqrt(static_cast<double>(row[c]) / l1);
++            row[c] = static_cast<float>(val);
++            l2 += val * val;
++        }
++        if (l2 > 1e-12) {
++            const double inv_norm = 1.0 / std::sqrt(l2);
++            for (int c = 0; c < out.cols; ++c) {
++                row[c] = static_cast<float>(static_cast<double>(row[c]) * inv_norm);
++            }
++        }
++    }
++    return out;
++}
++
++// Compute Lowe's nearest-neighbor ratio for matches[match_idx] against the
++// first neighbor sitting at a spatially distinct location (> kDistinctSpatialRadiusPx
++// away). Prevents multi-orientation/multi-scale SIFT siblings emitted on the
++// same ridge feature from self-cancelling true matches, while failing closed
++// (1.0) on non-finite distances, zero denominators, or collapsed point clusters.
++double spatially_distinct_ratio(const std::vector<cv::DMatch> &matches,
++                                std::size_t match_idx,
++                                const std::vector<cv::KeyPoint> &train_kps) noexcept
++{
++    if (matches.size() < 2 || match_idx >= matches.size()) {
++        return 1.0;
++    }
++    const int t0 = matches[match_idx].trainIdx;
++    if (t0 < 0 || static_cast<std::size_t>(t0) >= train_kps.size()) {
++        return 1.0;
++    }
++    const double d0 = static_cast<double>(matches[match_idx].distance);
++    if (!std::isfinite(d0) || d0 < 0.0) {
++        return 1.0;
++    }
++    const cv::Point2f &p0 = train_kps[static_cast<std::size_t>(t0)].pt;
++    const double r2 = kDistinctSpatialRadiusPx * kDistinctSpatialRadiusPx;
++
++    for (std::size_t j = 0; j < matches.size(); ++j) {
++        if (j == match_idx) {
++            continue;
++        }
++        const int tj = matches[j].trainIdx;
++        if (tj < 0 || static_cast<std::size_t>(tj) >= train_kps.size()) {
++            continue;
++        }
++        const cv::Point2f &pj = train_kps[static_cast<std::size_t>(tj)].pt;
++        const double dx = static_cast<double>(pj.x) - static_cast<double>(p0.x);
++        const double dy = static_cast<double>(pj.y) - static_cast<double>(p0.y);
++        if (dx * dx + dy * dy <= r2) {
++            continue;
++        }
++        const double dj = static_cast<double>(matches[j].distance);
++        if (!std::isfinite(dj) || dj <= 1e-12) {
++            return 1.0;
++        }
++        const double ratio = d0 / dj;
++        return std::isfinite(ratio) ? ratio : 1.0;
++    }
++
++    // Fail closed when all k nearest neighbors collapse into one cluster.
++    return 1.0;
++}
++
++struct MatchCandidate {
++    int q;
++    int t;
++    cv::Point2f p1;
++    cv::Point2f p2;
++    float a1;
++    float a2;
++    float s1;
++    float s2;
++    double ratio_prod;
++};
++
++int apply_translation_consensus(const std::vector<cv::Point2f> &pts1,
++                                const std::vector<cv::Point2f> &pts2,
++                                double a00, double a01,
++                                double a10, double a11,
++                                std::size_t denom_count)
++{
++    if (pts1.empty() || denom_count == 0) {
++        return 0;
++    }
++
++    std::vector<cv::Point2f> translations;
++    translations.reserve(pts1.size());
++    for (std::size_t i = 0; i < pts1.size(); ++i) {
++        const double projected_x = a00 * pts1[i].x + a01 * pts1[i].y;
++        const double projected_y = a10 * pts1[i].x + a11 * pts1[i].y;
++        translations.emplace_back(
++            static_cast<float>(pts2[i].x - projected_x),
++            static_cast<float>(pts2[i].y - projected_y));
++    }
++
++    int consensus = 0;
++    for (const auto &candidate : translations) {
++        int support = 0;
++        for (const auto &other : translations) {
++            if (std::hypot(candidate.x - other.x, candidate.y - other.y) <=
++                kTranslationConsensusRadius) {
++                ++support;
++            }
++        }
++        consensus = std::max(consensus, support);
++    }
++
++    const double consensus_ratio =
++        static_cast<double>(consensus) / static_cast<double>(denom_count);
++    if (consensus_ratio < kMinInlierRatio) {
++        return 0;
++    }
++    return consensus;
++}
++
++int match_forward_only_legacy(const SigfmImgInfo *frame,
++                              const SigfmImgInfo *enrolled,
++                              unsigned int flags)
++{
++    auto bfm = cv::BFMatcher::create(cv::NORM_L2);
++    std::vector<std::vector<cv::DMatch>> forward;
++    bfm->knnMatch(frame->descriptors, enrolled->descriptors, forward, 2);
++
++    std::vector<cv::Point2f> pts1;
++    std::vector<cv::Point2f> pts2;
++    pts1.reserve(forward.size());
++    pts2.reserve(forward.size());
++
++    for (const auto &pair : forward) {
++        if (pair.size() != 2) {
++            continue;
++        }
++        const double d0 = static_cast<double>(pair[0].distance);
++        const double d1 = static_cast<double>(pair[1].distance);
++        if (!std::isfinite(d0) || !std::isfinite(d1) || !(d0 < kLoweRatio * d1)) {
++            continue;
++        }
++
++        const int q = pair[0].queryIdx;
++        const int t = pair[0].trainIdx;
++        if (q < 0 || static_cast<std::size_t>(q) >= frame->keypoints.size() ||
++            t < 0 || static_cast<std::size_t>(t) >= enrolled->keypoints.size()) {
++            continue;
++        }
++
++        pts1.push_back(frame->keypoints[static_cast<std::size_t>(q)].pt);
++        pts2.push_back(enrolled->keypoints[static_cast<std::size_t>(t)].pt);
++    }
++
++    const std::size_t good_count = pts1.size();
++    if (good_count < kMinGoodMatches) {
++        return 0;
++    }
++
++    cv::Mat inl_mask;
++    cv::Mat model = cv::estimateAffinePartial2D(
++        pts1,
++        pts2,
++        inl_mask,
++        cv::RANSAC,
++        kRansacReprojThreshold,
++        kRansacMaxIters,
++        kRansacConfidence);
++
++    if (model.empty() || model.rows != 2 || model.cols != 3 ||
++        model.type() != CV_64FC1 || inl_mask.empty()) {
++        return 0;
++    }
++
++    const double a00 = model.at<double>(0, 0);
++    const double a01 = model.at<double>(0, 1);
++    const double a10 = model.at<double>(1, 0);
++    const double a11 = model.at<double>(1, 1);
++    const double scale = std::hypot(a00, a01);
++    if (!std::isfinite(scale) || scale < kMinScale || scale > kMaxScale ||
++        !std::isfinite(a10) || !std::isfinite(a11) ||
++        !std::isfinite(model.at<double>(0, 2)) ||
++        !std::isfinite(model.at<double>(1, 2))) {
++        return 0;
++    }
++
++    int inliers = cv::countNonZero(inl_mask);
++    const double inlier_ratio =
++        static_cast<double>(inliers) / static_cast<double>(good_count);
++    if (inlier_ratio < kMinInlierRatio) {
++        return 0;
++    }
++
++    if ((flags & static_cast<unsigned int>(SIGFM_MATCH_FLAG_TRANSLATION_CONSENSUS)) != 0U) {
++        std::vector<cv::Point2f> inl_p1;
++        std::vector<cv::Point2f> inl_p2;
++        inl_p1.reserve(static_cast<std::size_t>(inliers));
++        inl_p2.reserve(static_cast<std::size_t>(inliers));
++        for (std::size_t i = 0; i < good_count; ++i) {
++            if (inl_mask.at<unsigned char>(static_cast<int>(i)) == 0U) {
++                continue;
++            }
++            inl_p1.push_back(pts1[i]);
++            inl_p2.push_back(pts2[i]);
++        }
++        inliers = apply_translation_consensus(
++            inl_p1, inl_p2, a00, a01, a10, a11, good_count);
++    }
++
++    return inliers;
 +}
 +
 +} // namespace
@@ -2453,13 +2706,12 @@ index 0000000..c9312c4
 +            return -1;
 +        }
 +
-+        // Fail closed on non-finite features. knnMatch() and
-+        // estimateAffinePartial2D() handle NaN/Inf inputs in an
-+        // OpenCV-version-specific way, so every keypoint field and descriptor
-+        // value must be validated here before any matching happens. This runs
-+        // before the small-set early return below on purpose: a single NaN in
-+        // a one-row set is an error, not a zero-score non-match. Legitimate
-+        // empty sets skip the loop and keep their score of 0.
++        // Fail closed on non-finite features. knnMatch() and geometric solvers
++        // handle NaN/Inf inputs in an OpenCV-version-specific way, so every
++        // keypoint field and descriptor value must be validated here before any
++        // matching happens. This runs before the small-set early return below
++        // on purpose: a single NaN in a one-row set is an error (-1), not a
++        // zero-score non-match. Legitimate empty sets keep their score of 0.
 +        for (const SigfmImgInfo *info : {frame, enrolled}) {
 +            if (is_legitimate_empty(info)) {
 +                continue;
@@ -2484,117 +2736,410 @@ index 0000000..c9312c4
 +            return 0;
 +        }
 +
++        if ((flags & static_cast<unsigned int>(SIGFM_MATCH_FLAG_FORWARD_ONLY)) != 0U) {
++            return match_forward_only_legacy(frame, enrolled, flags);
++        }
++
++        const cv::Mat desc_a = to_rootsift(frame->descriptors);
++        const cv::Mat desc_b = to_rootsift(enrolled->descriptors);
++
 +        auto bfm = cv::BFMatcher::create(cv::NORM_L2);
++        const int k_fwd = std::min(kMaxKnnNeighbors, desc_b.rows);
++        const int k_bwd = std::min(kMaxKnnNeighbors, desc_a.rows);
 +        std::vector<std::vector<cv::DMatch>> forward;
 +        std::vector<std::vector<cv::DMatch>> backward;
-+        bfm->knnMatch(frame->descriptors, enrolled->descriptors, forward, 2);
-+        if ((flags & static_cast<unsigned int>(SIGFM_MATCH_FLAG_FORWARD_ONLY)) == 0U) {
-+            bfm->knnMatch(enrolled->descriptors, frame->descriptors, backward, 1);
-+        }
++        bfm->knnMatch(desc_a, desc_b, forward, k_fwd);
++        bfm->knnMatch(desc_b, desc_a, backward, k_bwd);
 +
-+        std::vector<cv::Point2f> pts1;
-+        std::vector<cv::Point2f> pts2;
-+        pts1.reserve(forward.size());
-+        pts2.reserve(forward.size());
++        std::vector<MatchCandidate> cands;
++        cands.reserve(forward.size());
++        const double distinct_r2 = kDistinctSpatialRadiusPx * kDistinctSpatialRadiusPx;
 +
-+        for (const auto &pair : forward) {
-+            if (pair.size() != 2 ||
-+                static_cast<double>(pair[0].distance) >=
-+                    kLoweRatio * static_cast<double>(pair[1].distance)) {
++        for (const auto &fwd_row : forward) {
++            if (fwd_row.empty()) {
 +                continue;
 +            }
-+
-+            const int q = pair[0].queryIdx;
-+            const int t = pair[0].trainIdx;
++            const int q = fwd_row[0].queryIdx;
++            const int t = fwd_row[0].trainIdx;
 +            if (q < 0 || static_cast<std::size_t>(q) >= frame->keypoints.size() ||
-+                t < 0 || static_cast<std::size_t>(t) >= enrolled->keypoints.size()) {
++                t < 0 || static_cast<std::size_t>(t) >= enrolled->keypoints.size() ||
++                static_cast<std::size_t>(t) >= backward.size() ||
++                backward[static_cast<std::size_t>(t)].empty()) {
 +                continue;
 +            }
 +
-+            // Mutual nearest neighbours remove ambiguous many-to-one matches.
-+            if ((flags & static_cast<unsigned int>(SIGFM_MATCH_FLAG_FORWARD_ONLY)) == 0U &&
-+                (backward.size() <= static_cast<std::size_t>(t) ||
-+                 backward[static_cast<std::size_t>(t)].size() != 1 ||
-+                 backward[static_cast<std::size_t>(t)][0].queryIdx != t ||
-+                 backward[static_cast<std::size_t>(t)][0].trainIdx != q)) {
++            // Reciprocal mutual-NN gate: allow reverse nearest matches within
++            // kDistinctSpatialRadiusPx (2.5 px) of query keypoint q (covering
++            // coincident multi-orientation/multi-scale SIFT siblings) without
++            // permitting many-to-one collapses across distinct locations.
++            const auto &bwd_row = backward[static_cast<std::size_t>(t)];
++            std::size_t bwd_match_idx = bwd_row.size();
++            if (bwd_row[0].queryIdx == t && bwd_row[0].trainIdx == q) {
++                bwd_match_idx = 0;
++            } else if (bwd_row[0].queryIdx == t) {
++                const cv::Point2f &pq = frame->keypoints[static_cast<std::size_t>(q)].pt;
++                for (std::size_t bi = 0; bi < bwd_row.size(); ++bi) {
++                    const auto &bm = bwd_row[bi];
++                    if (bm.queryIdx != t || bm.trainIdx < 0 ||
++                        static_cast<std::size_t>(bm.trainIdx) >= frame->keypoints.size()) {
++                        break;
++                    }
++                    if (bm.trainIdx == q) {
++                        bwd_match_idx = bi;
++                        break;
++                    }
++                    const cv::Point2f &pj =
++                        frame->keypoints[static_cast<std::size_t>(bm.trainIdx)].pt;
++                    const double dx = static_cast<double>(pj.x) - static_cast<double>(pq.x);
++                    const double dy = static_cast<double>(pj.y) - static_cast<double>(pq.y);
++                    if (dx * dx + dy * dy > distinct_r2) {
++                        break;
++                    }
++                }
++            }
++            if (bwd_match_idx >= bwd_row.size()) {
 +                continue;
 +            }
 +
-+            pts1.push_back(frame->keypoints[static_cast<std::size_t>(q)].pt);
-+            pts2.push_back(enrolled->keypoints[static_cast<std::size_t>(t)].pt);
++            const double rf = spatially_distinct_ratio(fwd_row, 0, enrolled->keypoints);
++            const double rb = spatially_distinct_ratio(bwd_row, bwd_match_idx, frame->keypoints);
++            const double ratio_prod = rf * rb;
++            if (!(rf < 1.0) || !(rb < 1.0) || !std::isfinite(ratio_prod) ||
++                !(std::sqrt(ratio_prod) < kSymLoweRatio)) {
++                continue;
++            }
++
++            const cv::KeyPoint &kp1 = frame->keypoints[static_cast<std::size_t>(q)];
++            const cv::KeyPoint &kp2 = enrolled->keypoints[static_cast<std::size_t>(t)];
++            if (kp1.size > 0.0F && kp2.size > 0.0F) {
++                const double sr =
++                    static_cast<double>(kp2.size) / static_cast<double>(kp1.size);
++                if (sr < kMinScale / kMaxScaleRatioErr ||
++                    sr > kMaxScale * kMaxScaleRatioErr) {
++                    continue;
++                }
++            }
++
++            cands.push_back(MatchCandidate{
++                q, t, kp1.pt, kp2.pt, kp1.angle, kp2.angle, kp1.size, kp2.size,
++                ratio_prod});
 +        }
 +
-+        const std::size_t good_count = pts1.size();
-+        if (good_count < kMinGoodMatches) {
++        if (cands.size() < kMinGoodMatches) {
 +            return 0;
 +        }
 +
-+        cv::Mat inl_mask;
-+        cv::Mat model = cv::estimateAffinePartial2D(
-+            pts1,
-+            pts2,
-+            inl_mask,
-+            cv::RANSAC,
-+            kRansacReprojThreshold,
-+            kRansacMaxIters,
-+            kRansacConfidence);
++        std::sort(cands.begin(), cands.end(),
++                  [](const MatchCandidate &lhs, const MatchCandidate &rhs) noexcept {
++                      if (lhs.ratio_prod != rhs.ratio_prod) {
++                          return lhs.ratio_prod < rhs.ratio_prod;
++                      }
++                      if (lhs.q != rhs.q) {
++                          return lhs.q < rhs.q;
++                      }
++                      return lhs.t < rhs.t;
++                  });
 +
-+        if (model.empty() || model.rows != 2 || model.cols != 3 ||
-+            model.type() != CV_64FC1 || inl_mask.empty()) {
++        const double dedup2 = kInlierDedupRadiusPx * kInlierDedupRadiusPx;
++        const double sibling_collapse_r2 =
++            kSiblingCollapseRadiusPx * kSiblingCollapseRadiusPx;
++
++        // Collapse only coincident SIFT sibling correspondences within
++        // 0.5 * kInlierDedupRadiusPx (1.75 px) on BOTH probe and template.
++        // By the triangle inequality (2 * 1.75 <= 3.5), two candidates merged
++        // into one unique_cand can never both survive 3.5 px inlier dedup,
++        // guaranteeing best_inliers.size() <= unique_good_count (ratio <= 1).
++        std::vector<std::size_t> unique_cands;
++        unique_cands.reserve(cands.size());
++        for (std::size_t i = 0; i < cands.size(); ++i) {
++            const auto &ci = cands[i];
++            bool dup = false;
++            for (std::size_t u_idx : unique_cands) {
++                const auto &cu = cands[u_idx];
++                const double d1x = static_cast<double>(ci.p1.x) - static_cast<double>(cu.p1.x);
++                const double d1y = static_cast<double>(ci.p1.y) - static_cast<double>(cu.p1.y);
++                const double d2x = static_cast<double>(ci.p2.x) - static_cast<double>(cu.p2.x);
++                const double d2y = static_cast<double>(ci.p2.y) - static_cast<double>(cu.p2.y);
++                if (d1x * d1x + d1y * d1y <= sibling_collapse_r2 &&
++                    d2x * d2x + d2y * d2y <= sibling_collapse_r2) {
++                    dup = true;
++                    break;
++                }
++            }
++            if (!dup) {
++                unique_cands.push_back(i);
++            }
++        }
++
++        const std::size_t unique_good_count = unique_cands.size();
++        if (unique_good_count < kMinGoodMatches) {
 +            return 0;
 +        }
 +
-+        const double a00 = model.at<double>(0, 0);
-+        const double a01 = model.at<double>(0, 1);
-+        const double a10 = model.at<double>(1, 0);
-+        const double a11 = model.at<double>(1, 1);
-+        const double scale = std::hypot(a00, a01);
-+        if (!std::isfinite(scale) || scale < kMinScale || scale > kMaxScale ||
-+            !std::isfinite(a10) || !std::isfinite(a11) ||
-+            !std::isfinite(model.at<double>(0, 2)) ||
-+            !std::isfinite(model.at<double>(1, 2))) {
++        const std::size_t pose1_limit = std::min(cands.size(), kMaxPairSearchCands);
++        const std::size_t pair_limit = std::min(unique_good_count, kMaxPairSearchCands);
++        const double reproj2 = kSimilarityReprojPx * kSimilarityReprojPx;
++        const double min_base2 = kMinPairBaselinePx * kMinPairBaselinePx;
++        const double min_sc_pre2 = (kMinScale - 1e-3) * (kMinScale - 1e-3);
++        const double max_sc_pre2 = (kMaxScale + 1e-3) * (kMaxScale + 1e-3);
++
++        struct Hit {
++            std::size_t idx;
++            double err2;
++        };
++        std::vector<Hit> hits;
++        hits.reserve(cands.size());
++
++        auto eval_model = [&](double ca, double sa, double tx, double ty,
++                              std::size_t min_needed,
++                              std::vector<std::size_t> &inliers_out,
++                              double &err_sum_out) -> std::size_t {
++            inliers_out.clear();
++            err_sum_out = 0.0;
++            const double sc = std::hypot(ca, sa);
++            if (!std::isfinite(sc) || !std::isfinite(tx) || !std::isfinite(ty) ||
++                sc < kMinScale - kScaleBoundaryEps ||
++                sc > kMaxScale + kScaleBoundaryEps) {
++                return 0;
++            }
++            const double theta_deg = std::atan2(sa, ca) * (180.0 / kPi);
++
++            hits.clear();
++            for (std::size_t k = 0; k < cands.size(); ++k) {
++                const auto &c = cands[k];
++                const double px = ca * static_cast<double>(c.p1.x) -
++                                  sa * static_cast<double>(c.p1.y) + tx;
++                const double py = sa * static_cast<double>(c.p1.x) +
++                                  ca * static_cast<double>(c.p1.y) + ty;
++                const double dx = px - static_cast<double>(c.p2.x);
++                const double dy = py - static_cast<double>(c.p2.y);
++                const double e2 = dx * dx + dy * dy;
++                if (!(e2 <= reproj2)) {
++                    continue;
++                }
++                if (c.a1 >= 0.0F && c.a2 >= 0.0F) {
++                    const double kp_rot =
++                        static_cast<double>(c.a2) - static_cast<double>(c.a1);
++                    if (std::fabs(angle_diff_deg(kp_rot, theta_deg)) >
++                        kMaxAngleErrorDeg) {
++                        continue;
++                    }
++                }
++                if (c.s1 > 0.0F && c.s2 > 0.0F) {
++                    const double rel_scale =
++                        (static_cast<double>(c.s2) / static_cast<double>(c.s1)) / sc;
++                    if (rel_scale < 1.0 / kMaxScaleRatioErr ||
++                        rel_scale > kMaxScaleRatioErr) {
++                        continue;
++                    }
++                }
++                hits.push_back(Hit{k, e2});
++            }
++
++            if (hits.size() < std::max(kMinGoodMatches, min_needed)) {
++                return 0;
++            }
++
++            std::sort(hits.begin(), hits.end(),
++                      [&](const Hit &lhs, const Hit &rhs) noexcept {
++                          if (lhs.err2 != rhs.err2) {
++                              return lhs.err2 < rhs.err2;
++                          }
++                          if (cands[lhs.idx].ratio_prod != cands[rhs.idx].ratio_prod) {
++                              return cands[lhs.idx].ratio_prod < cands[rhs.idx].ratio_prod;
++                          }
++                          return lhs.idx < rhs.idx;
++                      });
++
++            for (const Hit &h : hits) {
++                const auto &ck = cands[h.idx];
++                bool dup = false;
++                for (std::size_t acc_idx : inliers_out) {
++                    const auto &ca_cand = cands[acc_idx];
++                    const double d1x =
++                        static_cast<double>(ck.p1.x) - static_cast<double>(ca_cand.p1.x);
++                    const double d1y =
++                        static_cast<double>(ck.p1.y) - static_cast<double>(ca_cand.p1.y);
++                    const double d2x =
++                        static_cast<double>(ck.p2.x) - static_cast<double>(ca_cand.p2.x);
++                    const double d2y =
++                        static_cast<double>(ck.p2.y) - static_cast<double>(ca_cand.p2.y);
++                    if (d1x * d1x + d1y * d1y <= dedup2 ||
++                        d2x * d2x + d2y * d2y <= dedup2) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (!dup) {
++                    inliers_out.push_back(h.idx);
++                    err_sum_out += h.err2;
++                }
++            }
++
++            return inliers_out.size();
++        };
++
++        std::vector<std::size_t> best_inliers;
++        std::vector<std::size_t> cur_inliers;
++        best_inliers.reserve(unique_good_count);
++        cur_inliers.reserve(unique_good_count);
++        double best_err_sum = std::numeric_limits<double>::infinity();
++        double cur_err_sum = 0.0;
++        double best_ca = 1.0;
++        double best_sa = 0.0;
++
++        // Deterministic 1-point SIFT pose hypotheses + exact 2-point similarity
++        // pair hypotheses over physically distinct unique_cands: eliminates
++        // RANSAC RNG non-determinism and avoids redundant sibling pair work.
++        for (std::size_t i = 0; i < pose1_limit; ++i) {
++            if (cands[i].a1 < 0.0F || cands[i].a2 < 0.0F) {
++                continue;
++            }
++            const double rad =
++                (static_cast<double>(cands[i].a2) - static_cast<double>(cands[i].a1)) *
++                (kPi / 180.0);
++            const double sc_est =
++                (cands[i].s1 > 0.0F && cands[i].s2 > 0.0F)
++                    ? std::clamp(static_cast<double>(cands[i].s2) /
++                                     static_cast<double>(cands[i].s1),
++                                 kMinScale, kMaxScale)
++                    : 1.0;
++            const double ca = sc_est * std::cos(rad);
++            const double sa = sc_est * std::sin(rad);
++            const double tx = static_cast<double>(cands[i].p2.x) -
++                              (ca * static_cast<double>(cands[i].p1.x) -
++                               sa * static_cast<double>(cands[i].p1.y));
++            const double ty = static_cast<double>(cands[i].p2.y) -
++                              (sa * static_cast<double>(cands[i].p1.x) +
++                               ca * static_cast<double>(cands[i].p1.y));
++            const std::size_t count = eval_model(
++                ca, sa, tx, ty, best_inliers.size(), cur_inliers, cur_err_sum);
++            if (count > best_inliers.size() ||
++                (count == best_inliers.size() && count > 0 &&
++                 cur_err_sum < best_err_sum)) {
++                best_inliers = cur_inliers;
++                best_err_sum = cur_err_sum;
++                best_ca = ca;
++                best_sa = sa;
++            }
++        }
++
++        for (std::size_t ui = 0; ui < pair_limit; ++ui) {
++            const MatchCandidate &ci = cands[unique_cands[ui]];
++            for (std::size_t uj = ui + 1; uj < pair_limit; ++uj) {
++                const MatchCandidate &cj = cands[unique_cands[uj]];
++                const double dx1 =
++                    static_cast<double>(cj.p1.x) - static_cast<double>(ci.p1.x);
++                const double dy1 =
++                    static_cast<double>(cj.p1.y) - static_cast<double>(ci.p1.y);
++                const double d1_sq = dx1 * dx1 + dy1 * dy1;
++                if (d1_sq < min_base2) {
++                    continue;
++                }
++                const double dx2 =
++                    static_cast<double>(cj.p2.x) - static_cast<double>(ci.p2.x);
++                const double dy2 =
++                    static_cast<double>(cj.p2.y) - static_cast<double>(ci.p2.y);
++                const double sc2 = (dx2 * dx2 + dy2 * dy2) / d1_sq;
++                if (sc2 < min_sc_pre2 || sc2 > max_sc_pre2) {
++                    continue;
++                }
++                const double ca = (dx1 * dx2 + dy1 * dy2) / d1_sq;
++                const double sa = (dx1 * dy2 - dy1 * dx2) / d1_sq;
++                const double tx = static_cast<double>(ci.p2.x) -
++                                  (ca * static_cast<double>(ci.p1.x) -
++                                   sa * static_cast<double>(ci.p1.y));
++                const double ty = static_cast<double>(ci.p2.y) -
++                                  (sa * static_cast<double>(ci.p1.x) +
++                                   ca * static_cast<double>(ci.p1.y));
++                const std::size_t count = eval_model(
++                    ca, sa, tx, ty, best_inliers.size(), cur_inliers, cur_err_sum);
++                if (count > best_inliers.size() ||
++                    (count == best_inliers.size() && count > 0 &&
++                     cur_err_sum < best_err_sum)) {
++                    best_inliers = cur_inliers;
++                    best_err_sum = cur_err_sum;
++                    best_ca = ca;
++                    best_sa = sa;
++                }
++            }
++        }
++
++        // Closed-form Procrustes 4-DoF least-squares similarity refinement.
++        for (int iter = 0; iter < 2 && best_inliers.size() >= kMinGoodMatches; ++iter) {
++            double mx1 = 0.0;
++            double my1 = 0.0;
++            double mx2 = 0.0;
++            double my2 = 0.0;
++            const double inv_n = 1.0 / static_cast<double>(best_inliers.size());
++            for (std::size_t idx : best_inliers) {
++                mx1 += static_cast<double>(cands[idx].p1.x);
++                my1 += static_cast<double>(cands[idx].p1.y);
++                mx2 += static_cast<double>(cands[idx].p2.x);
++                my2 += static_cast<double>(cands[idx].p2.y);
++            }
++            mx1 *= inv_n;
++            my1 *= inv_n;
++            mx2 *= inv_n;
++            my2 *= inv_n;
++
++            double s1_sq = 0.0;
++            double c_dot = 0.0;
++            double c_cross = 0.0;
++            for (std::size_t idx : best_inliers) {
++                const double u1 = static_cast<double>(cands[idx].p1.x) - mx1;
++                const double v1 = static_cast<double>(cands[idx].p1.y) - my1;
++                const double u2 = static_cast<double>(cands[idx].p2.x) - mx2;
++                const double v2 = static_cast<double>(cands[idx].p2.y) - my2;
++                s1_sq += u1 * u1 + v1 * v1;
++                c_dot += u1 * u2 + v1 * v2;
++                c_cross += u1 * v2 - v1 * u2;
++            }
++            if (!(s1_sq > 1e-6)) {
++                break;
++            }
++
++            const double ca = c_dot / s1_sq;
++            const double sa = c_cross / s1_sq;
++            const double tx = mx2 - (ca * mx1 - sa * my1);
++            const double ty = my2 - (sa * mx1 + ca * my1);
++            const std::size_t count = eval_model(
++                ca, sa, tx, ty, best_inliers.size(), cur_inliers, cur_err_sum);
++            if (count > best_inliers.size() ||
++                (count == best_inliers.size() && cur_err_sum < best_err_sum)) {
++                best_inliers = cur_inliers;
++                best_err_sum = cur_err_sum;
++                best_ca = ca;
++                best_sa = sa;
++            } else {
++                break;
++            }
++        }
++
++        if (best_inliers.size() < kMinGoodMatches) {
 +            return 0;
 +        }
 +
-+        int inliers = cv::countNonZero(inl_mask);
 +        const double inlier_ratio =
-+            static_cast<double>(inliers) / static_cast<double>(good_count);
++            static_cast<double>(best_inliers.size()) /
++            static_cast<double>(unique_good_count);
 +        if (inlier_ratio < kMinInlierRatio) {
 +            return 0;
 +        }
 +
++        int inliers = static_cast<int>(best_inliers.size());
 +        if ((flags & static_cast<unsigned int>(SIGFM_MATCH_FLAG_TRANSLATION_CONSENSUS)) != 0U) {
-+            std::vector<cv::Point2f> translations;
-+            translations.reserve(static_cast<std::size_t>(inliers));
-+            for (std::size_t i = 0; i < good_count; ++i) {
-+                if (inl_mask.at<unsigned char>(static_cast<int>(i)) == 0U) {
-+                    continue;
-+                }
-+                const double projected_x = a00 * pts1[i].x + a01 * pts1[i].y;
-+                const double projected_y = a10 * pts1[i].x + a11 * pts1[i].y;
-+                translations.emplace_back(
-+                    static_cast<float>(pts2[i].x - projected_x),
-+                    static_cast<float>(pts2[i].y - projected_y));
++            std::vector<cv::Point2f> inl_p1;
++            std::vector<cv::Point2f> inl_p2;
++            inl_p1.reserve(best_inliers.size());
++            inl_p2.reserve(best_inliers.size());
++            for (std::size_t idx : best_inliers) {
++                inl_p1.push_back(cands[idx].p1);
++                inl_p2.push_back(cands[idx].p2);
 +            }
-+
-+            int consensus = 0;
-+            for (const auto &candidate : translations) {
-+                int support = 0;
-+                for (const auto &other : translations) {
-+                    if (std::hypot(candidate.x - other.x, candidate.y - other.y) <=
-+                        kTranslationConsensusRadius) {
-+                        ++support;
-+                    }
-+                }
-+                consensus = std::max(consensus, support);
-+            }
-+
-+            const double consensus_ratio =
-+                static_cast<double>(consensus) / static_cast<double>(good_count);
-+            if (consensus_ratio < kMinInlierRatio) {
-+                return 0;
-+            }
-+            inliers = consensus;
++            inliers = apply_translation_consensus(
++                inl_p1, inl_p2, best_ca, -best_sa, best_sa, best_ca,
++                unique_good_count);
 +        }
 +
 +        return inliers;
@@ -2615,10 +3160,10 @@ index 0000000..c9312c4
 +}
 diff --git a/libfprint/sigfm/sigfm.hpp b/libfprint/sigfm/sigfm.hpp
 new file mode 100644
-index 0000000..8b9d004
+index 0000000..6a0259c
 --- /dev/null
 +++ b/libfprint/sigfm/sigfm.hpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,136 @@
 +// SIGFM algorithm for libfprint
 +//
 +// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
@@ -2687,13 +3232,15 @@ index 0000000..8b9d004
 + *
 + * @param frame Print to be checked (probe side)
 + * @param enrolled Canonical print to verify against (template side)
-+ * @return int Number of geometrically consistent inliers (>= 0), or < 0 on error
++ * @return int Number of geometrically consistent unique inliers (>= 0), or < 0 on error
 + *
-+ * The score is directional: the forward Lowe-ratio test runs frame ->
-+ * enrolled only, while the reverse pass is a plain mutual-nearest-neighbour
-+ * check without its own ratio test. Swapping @frame and @enrolled is
-+ * therefore not guaranteed to produce the same score. Callers must always
-+ * pass the probe as @frame and the enrolled template as @enrolled.
++ * Uses RootSIFT (Hellinger) descriptors, mutual nearest neighbours with
++ * spatially-distinct symmetric geometric-mean Lowe ratio filtering, and
++ * deterministic orientation/scale-consistent 4-DoF similarity verification
++ * with closed-form Procrustes refinement and multi-scale spatial deduplication.
++ * Reprojection tolerance is evaluated in @enrolled coordinates, so swapping
++ * @frame and @enrolled is not guaranteed to produce an identical count;
++ * callers should always pass the probe as @frame and template as @enrolled.
 + */
 +int sigfm_match_score(SigfmImgInfo *frame, SigfmImgInfo *enrolled);
 +
@@ -2701,7 +3248,7 @@ index 0000000..8b9d004
 + * @brief A/B-test variant of sigfm_match_score()
 + *
 + * FORWARD_ONLY disables reciprocal matching; TRANSLATION_CONSENSUS adds a
-+ * post-RANSAC translation-cluster gate. Unknown flag bits are rejected.
++ * post-fit translation-cluster gate. Unknown flag bits are rejected.
 + * The score is directional (see sigfm_match_score()).
 + */
 +int sigfm_match_score_with_flags(SigfmImgInfo *frame, SigfmImgInfo *enrolled,
@@ -2755,10 +3302,10 @@ index 0000000..8b9d004
 +#endif
 diff --git a/libfprint/sigfm/tests.cpp b/libfprint/sigfm/tests.cpp
 new file mode 100644
-index 0000000..4d766eb
+index 0000000..9bc3646
 --- /dev/null
 +++ b/libfprint/sigfm/tests.cpp
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,814 @@
 +// SIGFM unit tests (synthetic, no real biometric data)
 +//
 +// Copyright (C) 2022 Matthieu CHARETTE <matthieu.charette@gmail.com>
@@ -3401,6 +3948,176 @@ index 0000000..4d766eb
 +        CHECK(sigfm_match_score_with_flags(
 +                  probe.get(), enrolled.get(), SIGFM_MATCH_FLAG_TRANSLATION_CONSENSUS) == 10);
 +        CHECK(sigfm_match_score_with_flags(probe.get(), enrolled.get(), 0x80000000U) < 0);
++    }
++
++    TEST_CASE("rotation invariance across 0..180 deg and RNG determinism")
++    {
++        cv::Mat canvas = make_synthetic_pattern(280, 280, 7771);
++        cv::Mat other_canvas = make_synthetic_pattern(280, 280, 88823);
++
++        auto crop_rotated = [](const cv::Mat &src, double angle_deg,
++                               double scale, double shift_x, double shift_y) -> cv::Mat {
++            constexpr double kPi = 3.14159265358979323846;
++            const double rad = angle_deg * kPi / 180.0;
++            const double alpha = scale * std::cos(rad);
++            const double beta = scale * std::sin(rad);
++            const double cx = src.cols * 0.5 + shift_x;
++            const double cy = src.rows * 0.5 + shift_y;
++            cv::Mat m(2, 3, CV_64F);
++            m.at<double>(0, 0) = alpha;
++            m.at<double>(0, 1) = -beta;
++            m.at<double>(0, 2) = cx - (alpha * 80.0 - beta * 64.0);
++            m.at<double>(1, 0) = beta;
++            m.at<double>(1, 1) = alpha;
++            m.at<double>(1, 2) = cy - (beta * 80.0 + alpha * 64.0);
++            cv::Mat out;
++            cv::warpAffine(src, out, m, cv::Size(160, 128),
++                           cv::INTER_CUBIC | cv::WARP_INVERSE_MAP,
++                           cv::BORDER_REFLECT_101);
++            return out;
++        };
++
++        cv::Mat base = crop_rotated(canvas, 0.0, 1.0, 0.0, 0.0);
++        cv::Mat imp = crop_rotated(other_canvas, 45.0, 1.0, 0.0, 0.0);
++        SigfmPtr info_base(sigfm_extract(base.data, base.cols, base.rows));
++        SigfmPtr info_imp(sigfm_extract(imp.data, imp.cols, imp.rows));
++        REQUIRE(info_base != nullptr);
++        REQUIRE(info_imp != nullptr);
++
++        const double angles[] = {0.0, 30.0, 45.0, 60.0, 90.0, 135.0, 180.0};
++        for (double ang : angles) {
++            cv::Mat rot = crop_rotated(canvas, ang, 1.03, 5.0, -4.0);
++            SigfmPtr info_rot(sigfm_extract(rot.data, rot.cols, rot.rows));
++            REQUIRE(info_rot != nullptr);
++
++            cv::setRNGSeed(1);
++            const int s1 = sigfm_match_score(info_rot.get(), info_base.get());
++            cv::setRNGSeed(99999);
++            const int s2 = sigfm_match_score(info_rot.get(), info_base.get());
++
++            CHECK(s1 == s2);
++            CHECK(s1 >= 10);
++        }
++
++        CHECK(sigfm_match_score(info_imp.get(), info_base.get()) <= 5);
++    }
++
++    TEST_CASE("orientation and scale consistency reject geometrically incoherent pairs")
++    {
++        const std::vector<cv::Point2f> base_pts = {
++            {15.0F, 15.0F}, {45.0F, 20.0F}, {90.0F, 18.0F}, {130.0F, 25.0F}, {25.0F, 60.0F},
++            {75.0F, 55.0F}, {120.0F, 65.0F}, {20.0F, 105.0F}, {80.0F, 100.0F}, {135.0F, 110.0F},
++        };
++        SigfmPtr ref = make_synthetic_features(base_pts);
++        SigfmPtr rot90 = make_synthetic_features(transform_pts(base_pts, 1.0, 90.0, 150.0F, 10.0F));
++
++        // Without updating keypoint orientations (+90 deg mismatch > 20 deg), rejected.
++        CHECK(sigfm_match_score(ref.get(), rot90.get()) == 0);
++
++        // With matching rotated keypoint angles (30 + 90 = 120 deg), all 10 match.
++        for (auto &kp : rot90->keypoints) {
++            kp.angle = 120.0F;
++        }
++        CHECK(sigfm_match_score(ref.get(), rot90.get()) == 10);
++
++        // Wildly mismatched keypoint octave size (4.0 vs 12.0 = 3.0x > 1.55x) is rejected.
++        SigfmPtr bad_scale = make_synthetic_features(transform_pts(base_pts, 1.0, 90.0, 150.0F, 10.0F));
++        for (auto &kp : bad_scale->keypoints) {
++            kp.angle = 120.0F;
++            kp.size = 12.0F;
++        }
++        CHECK(sigfm_match_score(ref.get(), bad_scale.get()) == 0);
++    }
++
++    TEST_CASE("spatially-distinct ratio and multi-scale dedup handle siblings and fail closed")
++    {
++        const std::vector<cv::Point2f> base_pts = {
++            {15.0F, 15.0F}, {55.0F, 20.0F}, {100.0F, 22.0F},
++            {25.0F, 70.0F}, {85.0F, 75.0F}, {130.0F, 90.0F},
++        };
++        SigfmPtr probe = make_synthetic_features(base_pts);
++        SigfmPtr enrolled = make_synthetic_features(transform_pts(base_pts, 1.0, 45.0, 60.0F, -10.0F));
++        for (auto &kp : enrolled->keypoints) {
++            kp.angle = 75.0F;
++        }
++
++        // Emit 4x multi-orientation / multi-octave siblings (within 2.0 px) on
++        // both probe and enrolled: spatially-distinct ratio preserves all 6
++        // correspondences while 3.5 px physical dedup returns 6 (never 24) and
++        // preserves the inlier ratio.
++        const std::size_t orig_n = base_pts.size();
++        cv::Mat p_desc(static_cast<int>(orig_n * 4), 128, CV_32F, cv::Scalar(0));
++        cv::Mat e_desc(static_cast<int>(orig_n * 4), 128, CV_32F, cv::Scalar(0));
++        probe->descriptors.copyTo(p_desc.rowRange(0, static_cast<int>(orig_n)));
++        enrolled->descriptors.copyTo(e_desc.rowRange(0, static_cast<int>(orig_n)));
++
++        const float dx_offs[3] = {0.0F, 1.2F, -1.0F};
++        const float dy_offs[3] = {0.0F, -0.8F, 1.1F};
++        const float p_angs[3]  = {210.0F, 30.0F, 210.0F};
++        const float e_angs[3]  = {255.0F, 75.0F, 255.0F};
++
++        for (int s = 0; s < 3; ++s) {
++            for (std::size_t i = 0; i < orig_n; ++i) {
++                const int dst_row = static_cast<int>((s + 1) * orig_n + i);
++                cv::KeyPoint p_sib = probe->keypoints[i];
++                p_sib.pt.x += dx_offs[s];
++                p_sib.pt.y += dy_offs[s];
++                p_sib.angle = p_angs[s];
++                probe->keypoints.push_back(p_sib);
++                probe->descriptors.row(static_cast<int>(i)).copyTo(p_desc.row(dst_row));
++                p_desc.at<float>(dst_row, 118 + s) += 0.02F;
++
++                cv::KeyPoint e_sib = enrolled->keypoints[i];
++                e_sib.pt.x += dx_offs[s];
++                e_sib.pt.y += dy_offs[s];
++                e_sib.angle = e_angs[s];
++                enrolled->keypoints.push_back(e_sib);
++                enrolled->descriptors.row(static_cast<int>(i)).copyTo(e_desc.row(dst_row));
++                e_desc.at<float>(dst_row, 118 + s) += 0.02F;
++            }
++        }
++        probe->descriptors = p_desc;
++        enrolled->descriptors = e_desc;
++        CHECK(sigfm_match_score(probe.get(), enrolled.get()) == 6);
++
++        // Dense cluster at a single location has no distinct competitor within
++        // kMaxKnnNeighbors -> must fail closed (0).
++        const std::vector<cv::Point2f> dense_pts(6, {40.0F, 40.0F});
++        SigfmPtr dense_a = make_synthetic_features(dense_pts);
++        SigfmPtr dense_b = make_synthetic_features(dense_pts);
++        CHECK(sigfm_match_score(dense_a.get(), dense_b.get()) == 0);
++
++        // Huge negative synthetic descriptors overflowing L2 to +inf must fail
++        // closed (0) without NaN reaching std::sort.
++        SigfmPtr huge_neg_a = make_synthetic_features(base_pts);
++        SigfmPtr huge_neg_b = make_synthetic_features(base_pts);
++        for (int r = 0; r < huge_neg_a->descriptors.rows; ++r) {
++            huge_neg_a->descriptors.at<float>(r, r) = -1e25F;
++            huge_neg_b->descriptors.at<float>(r, (r + 1) % 6) = -1e25F;
++        }
++        CHECK(sigfm_match_score(huge_neg_a.get(), huge_neg_b.get()) == 0);
++
++        // Triangle-inequality denominator guard: 3 collinear points spaced by
++        // 2.0 px (span 4.0 px > 3.5 px dedup radius, so at most 2 unique
++        // inliers) plus 6 scrambled outliers (total >= 8 unique_cands) has
++        // true ratio <= 2/8 = 0.25 < 0.30 and must be rejected (0).
++        const std::vector<cv::Point2f> tri_pts = {
++            {40.0F, 40.0F}, {38.0F, 40.0F}, {42.0F, 40.0F},
++            {10.0F, 10.0F}, {90.0F, 15.0F}, {130.0F, 20.0F},
++            {15.0F, 95.0F}, {85.0F, 100.0F}, {135.0F, 105.0F},
++        };
++        std::vector<cv::Point2f> tri_dst = tri_pts;
++        const std::vector<cv::Point2f> tri_offs = {
++            {45.0F, -30.0F}, {-40.0F, 50.0F}, {-55.0F, 40.0F},
++            {60.0F, -45.0F}, {-35.0F, -50.0F}, {-60.0F, -35.0F},
++        };
++        for (std::size_t i = 3; i < tri_dst.size(); ++i) {
++            tri_dst[i].x += tri_offs[i - 3].x;
++            tri_dst[i].y += tri_offs[i - 3].y;
++        }
++        SigfmPtr tri_a = make_synthetic_features(tri_pts);
++        SigfmPtr tri_b = make_synthetic_features(tri_dst);
++        CHECK(sigfm_match_score(tri_a.get(), tri_b.get()) == 0);
 +    }
 +}
 diff --git a/meson.build b/meson.build
@@ -4741,16 +5458,19 @@ index 0000000..866e123
 +}
 diff --git a/tests/test-goodix-gm168-frame-layout.c b/tests/test-goodix-gm168-frame-layout.c
 new file mode 100644
-index 0000000..3fc3add
+index 0000000..3dfb5b4
 --- /dev/null
 +++ b/tests/test-goodix-gm168-frame-layout.c
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,228 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
-+/* Synthetic Goodix GM168SEC frame-layout and 12-bit decoder test. */
++/* Synthetic Goodix GM168SEC frame-layout, 12-bit decoder, and ridge-ops test. */
 +
 +#include <glib.h>
++#include <math.h>
++#include <string.h>
 +
 +#include "drivers/goodix_gm168/gm168_frame_layout.h"
++#include "drivers/goodix_gm168/gm168_image_ops.h"
 +
 +static void
 +test_stream_to_image_index (void)
@@ -4822,6 +5542,141 @@ index 0000000..3fc3add
 +  g_assert_cmpint (gm168_decode_frame (wire, sizeof (wire), NULL), ==, -1);
 +}
 +
++static double
++central_rms_u8 (const guint8 *img, int w, int h)
++{
++  const int x0 = 16, x1 = w - 16;
++  const int y_start = 12, y_end = h - 12;
++  const int count = (x1 - x0) * (y_end - y_start);
++  double sum = 0.0;
++  double sse = 0.0;
++
++  for (int r = y_start; r < y_end; r++)
++    for (int c = x0; c < x1; c++)
++      sum += img[r * w + c];
++
++  const double mean = sum / (double) count;
++  for (int r = y_start; r < y_end; r++)
++    {
++      for (int c = x0; c < x1; c++)
++        {
++          double d = (double) img[r * w + c] - mean;
++          sse += d * d;
++        }
++    }
++  return sqrt (sse / (double) count);
++}
++
++static void
++test_isotropic_preproc_and_bicubic_2x (void)
++{
++  g_autofree guint16 *raw = g_new0 (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *bg = g_new0 (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint16 *sub = g_new0 (guint16, GM168_FRAME_PIXELS);
++  g_autofree guint8 *norm0 = g_new0 (guint8, GM168_FRAME_PIXELS);
++  g_autofree guint8 *norm45 = g_new0 (guint8, GM168_FRAME_PIXELS);
++  g_autofree guint8 *norm90 = g_new0 (guint8, GM168_FRAME_PIXELS);
++  g_autofree guint8 *mask = g_new0 (guint8, GM168_FRAME_PIXELS);
++  g_autofree double *iso_scratch =
++    g_new0 (double, gm168_iso_gaussian_normalize_scratch_len (GM168_FRAME_W,
++                                                              GM168_FRAME_H));
++  g_autofree gint32 *bic_scratch =
++    g_new0 (gint32, gm168_resize_2x_bicubic_scratch_len (GM168_FRAME_W,
++                                                         GM168_FRAME_H));
++  g_autofree guint8 *up_fwd = g_new0 (guint8, GM168_OUTPUT_W * GM168_OUTPUT_H);
++  g_autofree guint8 *up_rev = g_new0 (guint8, GM168_OUTPUT_W * GM168_OUTPUT_H);
++  g_autofree guint8 *src_rev = g_new0 (guint8, GM168_FRAME_PIXELS);
++
++  /* 1. Lossless 12-bit BG subtraction preserves strong (bg - raw > 2048) ridges */
++  for (guint i = 0; i < GM168_FRAME_PIXELS; i++)
++    {
++      bg[i] = 3300;
++      raw[i] = (i & 1U) ? 400 : 900; /* -2900 and -2400 ADC counts */
++    }
++  g_assert_cmpint (gm168_bg_subtract_u16 (raw, bg, sub, GM168_FRAME_PIXELS), ==, 0);
++  g_assert_cmpuint (sub[0], ==, 4096 - 2400);
++  g_assert_cmpuint (sub[1], ==, 4096 - 2900);
++  g_assert_cmpuint (sub[0] - sub[1], ==, 500);
++  g_assert_cmpint (gm168_bg_subtract_u16 (NULL, bg, sub, GM168_FRAME_PIXELS), ==, -1);
++
++  /* 2. Empty-glass weak noise (+/-7 ADC counts post-smoothing) stays damped
++   *    below the 25.0 grey-level active-tile threshold around neutral 0x80 */
++  for (int r = 0; r < GM168_FRAME_H; r++)
++    for (int c = 0; c < GM168_FRAME_W; c++)
++      sub[r * GM168_FRAME_W + c] =
++        (guint16) (GM168_BG_SUB_OFFSET + (((r * 3 + c * 5) & 1) ? 7 : -7));
++
++  g_assert_cmpint (gm168_iso_gaussian_normalize (sub, NULL, norm0,
++                                                 GM168_FRAME_W, GM168_FRAME_H,
++                                                 iso_scratch), ==, 0);
++  g_assert_cmpfloat (central_rms_u8 (norm0, GM168_FRAME_W, GM168_FRAME_H), <, 25.0);
++
++  /* 3. Rotational isotropy across 0, 45, and 90 deg sinusoidal 9px ridges */
++  const double kFreq = 2.0 * G_PI / 9.0;
++  const double angles_deg[3] = { 0.0, 45.0, 90.0 };
++  guint8 *outs[3] = { norm0, norm45, norm90 };
++
++  for (int a = 0; a < 3; a++)
++    {
++      double rad = angles_deg[a] * (G_PI / 180.0);
++      double ca = cos (rad);
++      double sa = sin (rad);
++
++      for (int r = 0; r < GM168_FRAME_H; r++)
++        {
++          for (int c = 0; c < GM168_FRAME_W; c++)
++            {
++              double proj = ca * (double) c + sa * (double) r;
++              double val = GM168_BG_SUB_OFFSET - 600.0 + 320.0 * cos (kFreq * proj);
++              sub[r * GM168_FRAME_W + c] = (guint16) (val + 0.5);
++            }
++        }
++      g_assert_cmpint (gm168_iso_gaussian_normalize (sub, NULL, outs[a],
++                                                     GM168_FRAME_W, GM168_FRAME_H,
++                                                     iso_scratch), ==, 0);
++      for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++        {
++          g_assert_cmpuint (outs[a][i], >, 2);
++          g_assert_cmpuint (outs[a][i], <, 253);
++        }
++    }
++
++  double rms0 = central_rms_u8 (norm0, GM168_FRAME_W, GM168_FRAME_H);
++  double rms45 = central_rms_u8 (norm45, GM168_FRAME_W, GM168_FRAME_H);
++  double rms90 = central_rms_u8 (norm90, GM168_FRAME_W, GM168_FRAME_H);
++  g_assert_cmpfloat (rms0, >, 55.0);
++  g_assert_cmpfloat (fabs (rms45 - rms0) / rms0, <, 0.05);
++  g_assert_cmpfloat (fabs (rms90 - rms0) / rms0, <, 0.05);
++
++  /* Optional mask == 0 forces neutral 0x80 */
++  memset (mask, 0, GM168_FRAME_PIXELS);
++  g_assert_cmpint (gm168_iso_gaussian_normalize (sub, mask, norm0,
++                                                 GM168_FRAME_W, GM168_FRAME_H,
++                                                 iso_scratch), ==, 0);
++  for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++    g_assert_cmpuint (norm0[i], ==, 0x80);
++
++  /* 4. Pixel-centered 2x Catmull-Rom bicubic preserves constants & 180-deg symmetry */
++  g_assert_cmpint (gm168_resize_2x_bicubic (norm0, GM168_FRAME_W, GM168_FRAME_H,
++                                            up_fwd, bic_scratch), ==, 0);
++  for (int i = 0; i < GM168_OUTPUT_W * GM168_OUTPUT_H; i++)
++    g_assert_cmpuint (up_fwd[i], ==, 0x80);
++
++  for (int i = 0; i < GM168_FRAME_PIXELS; i++)
++    src_rev[i] = norm45[GM168_FRAME_PIXELS - 1 - i];
++
++  g_assert_cmpint (gm168_resize_2x_bicubic (norm45, GM168_FRAME_W, GM168_FRAME_H,
++                                            up_fwd, bic_scratch), ==, 0);
++  g_assert_cmpint (gm168_resize_2x_bicubic (src_rev, GM168_FRAME_W, GM168_FRAME_H,
++                                            up_rev, bic_scratch), ==, 0);
++  const int out_n = GM168_OUTPUT_W * GM168_OUTPUT_H;
++  for (int i = 0; i < out_n; i++)
++    g_assert_cmpuint (up_fwd[i], ==, up_rev[out_n - 1 - i]);
++
++  g_assert_cmpint (gm168_resize_2x_bicubic (NULL, GM168_FRAME_W, GM168_FRAME_H,
++                                            up_fwd, bic_scratch), ==, -1);
++}
++
 +int
 +main (int argc, char **argv)
 +{
@@ -4830,6 +5685,8 @@ index 0000000..3fc3add
 +                   test_stream_to_image_index);
 +  g_test_add_func ("/goodix-gm168/decode-packed-frame",
 +                   test_decode_packed_frame);
++  g_test_add_func ("/goodix-gm168/isotropic-preproc-and-bicubic-2x",
++                   test_isotropic_preproc_and_bicubic_2x);
 +
 +  return g_test_run ();
 +}
